@@ -81,7 +81,7 @@ echo "/path/to/prompts" > <workspace>/.team-status/briefs-root
 
 ### Project profile (`project.json`)
 
-`<workspace>/.team-status/project.json` is the machine contract for one workspace. When present, `board` validates it and resolves the briefs directory, issue roots, close-out adapter, and repo list from it instead of relying on per-project prompt paths:
+`<workspace>/.team-status/project.json` is the machine contract for one workspace. When present, `board project` reports the validated profile and `serve`/`monitor` resolve only `briefs.dir` from it for the served `briefs/` link; the rest is consumed by the `/ship` and `/team` prompt stack instead of hardcoded per-project paths:
 
 ```json
 {
@@ -95,7 +95,7 @@ echo "/path/to/prompts" > <workspace>/.team-status/briefs-root
 ```
 
 - `board project` prints the resolved profile as aligned human lines; `board project --json` prints it as JSON. A missing or invalid profile exits `2` and lists every missing required key. `archive_dir` defaults to `<briefs.dir>/_archive` and `repos` defaults to `{}`.
-- `issues.layout` is `flat` (one `<ID> — <topic>.md` per issue under `issues.root`) or `bugs-ideas` (`issues.root/{bugs,ideas}/`).
+- `issues.layout` has exactly two values: `nested` = `<root>/<repo>/{bugs,ideas}` and `flat` = `<root>/{bugs,ideas}`. Any other value (including the retired `bugs-ideas`) is rejected, and the error names `flat, nested`.
 - Briefs link precedence: `AGENT_BOARD_BRIEFS`/`BOARD_BRIEFS` > `project.json` `briefs.dir` > the legacy `<ROOT>/briefs-root` file. When the profile supplies the directory and no `briefs-root` exists, `serve`/`monitor` write it for compatibility; an existing `briefs-root` is never overwritten.
 - **SCOPE MISMATCH — stop and ask** if the target repo is neither the workspace root nor listed in `repos`, or if any write path falls outside the resolved profile's briefs/issues roots; never fall back to another project's vault. A named legacy fallback applies only when no profile exists and the working directory is inside that legacy workspace.
 

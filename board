@@ -972,7 +972,7 @@ def cmd_usage(a):
     print(f"usage {batch}/{resolved_lane} ({sid}): in={tok['in']} out={tok['out']}")
 
 
-PROJECT_LAYOUTS = frozenset({"flat", "bugs-ideas"})
+PROJECT_LAYOUTS = frozenset({"flat", "nested"})
 PROJECT_REQUIRED_KEYS = (
     "schema_version",
     "project",

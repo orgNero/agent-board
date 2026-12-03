@@ -664,13 +664,26 @@ class AgentBoardTest(unittest.TestCase):
         for key in ("issues.adapter", "issues.root", "issues.layout", "briefs.dir", "closeout.adapter"):
             self.assertIn(key, r.stderr)
 
+    def test_project_accepts_live_issue_layouts(self):
+        for layout in ("flat", "nested"):
+            self._write_project_profile(issues={
+                "adapter": "obsidian-frontmatter",
+                "root": str(self.ws / "vault"),
+                "layout": layout,
+            })
+            r = self.run_board("project", "--json", expect=0)
+            self.assertEqual(json.loads(r.stdout)["issues"]["layout"], layout)
+
         self._write_project_profile(issues={
             "adapter": "obsidian-frontmatter",
             "root": str(self.ws / "vault"),
-            "layout": "nested",
+            "layout": "bugs-ideas",
         })
         r = self.run_board("project", "--json", expect=2)
         self.assertIn("issues.layout", r.stderr)
+        self.assertIn("flat", r.stderr)
+        self.assertIn("nested", r.stderr)
+        self.assertIn("bugs-ideas", r.stderr)
 
     def test_ensure_links_profile_precedence(self):
         second = self.ws / "profile-prompts"
