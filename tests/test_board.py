@@ -281,6 +281,50 @@ class AgentBoardTest(unittest.TestCase):
         r = self.run_board("pulse", "--batch", "20261203-1200", "--lane", "A", "late", sid="ses_child_a", expect=2)
         self.assertIn("terminal state", r.stderr)
 
+    def test_usage_multi_session_rollup_and_ownership_guard(self):
+        self.run_board(
+            "init", "--batch", "20261203-1215", "--repo", "app",
+            "--lanes", "A=JIRA-50", sid="ses_lead",
+        )
+        # Lane A runs brief-writer (ses_bw) then implementer (ses_impl)
+        self.run_board("A=b", "--session", "A", "ses_bw", sid="ses_lead")
+        self.run_board(
+            "pulse", "--tokens-in", "10000", "--tokens-out", "1200",
+            "--tokens-cache", "50000", "drafting brief", sid="ses_bw",
+        )
+        self.run_board("A=r", "--session", "A", "ses_impl", sid="ses_lead")
+        self.run_board(
+            "usage", "--batch", "20261203-1215", "--session", "ses_impl",
+            "--in", "25000", "--out", "4000", "--reasoning", "3000", sid=None,
+        )
+        # Lead session usage attributed to LEAD
+        self.run_board(
+            "usage", "--batch", "20261203-1215", "--session", "ses_lead",
+            "--in", "5000", "--out", "800", sid=None,
+        )
+        # Foreign session cannot inject usage
+        r = self.run_board(
+            "usage", "--batch", "20261203-1215", "--session", "ses_foreign",
+            "--in", "999", "--out", "999", sid=None, expect=2,
+        )
+        self.assertIn("does not belong to batch", r.stderr)
+
+        # Past session (ses_bw) can still receive a final usage update after lane moved on
+        self.run_board(
+            "usage", "--batch", "20261203-1215", "--session", "ses_bw",
+            "--in", "12000", "--out", "1500", "--cache", "60000", sid=None,
+        )
+
+        doc = json.loads((self.state / "20261203-1215" / "status.json").read_text())
+        self.assertEqual(doc["usage"]["ses_bw"]["lane"], "A")
+        self.assertEqual(doc["usage"]["ses_impl"]["lane"], "A")
+        self.assertEqual(doc["usage"]["ses_lead"]["lane"], "LEAD")
+
+        # batches.json rolls up exact sum across ses_bw + ses_impl + ses_lead (no double-count)
+        idx = json.loads((self.state / "batches.json").read_text())
+        b = [x for x in idx["batches"] if x["batch"] == "20261203-1215"][0]
+        self.assertEqual(b["tokens"], {"in": 42000, "out": 6300, "cache": 60000, "reasoning": 3000})
+
 
 if __name__ == "__main__":
     unittest.main()

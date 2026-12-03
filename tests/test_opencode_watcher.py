@@ -37,7 +37,11 @@ class OpenCodeWatcherTest(unittest.TestCase):
                 time_busy INTEGER,
                 time_idle INTEGER,
                 idle_outcome TEXT,
-                time_updated INTEGER
+                time_updated INTEGER,
+                tokens_input INTEGER DEFAULT 0,
+                tokens_output INTEGER DEFAULT 0,
+                tokens_reasoning INTEGER DEFAULT 0,
+                tokens_cache_read INTEGER DEFAULT 0
             );
             CREATE TABLE session_part (
                 message_id TEXT,
@@ -79,6 +83,8 @@ class OpenCodeWatcherTest(unittest.TestCase):
             "init", "--batch", "20261203-1300", "--repo", "app",
             "--lanes", "A=JIRA-10; B=JIRA-11; C=JIRA-12", sid="ses_lead",
         )
+        # Lane A runs brief-writer first (ses_a_bw), then implementer (ses_a)
+        self._run_board("A=b", "--session", "A", "ses_a_bw", sid="ses_lead")
         self._run_board("A=r", "--session", "A", "ses_a", sid="ses_lead")
         self._run_board("B=b", "--session", "B", "ses_b", sid="ses_lead")
         self._run_board("C=d:abc123", "--session", "C", "ses_c", sid="ses_lead")
@@ -86,11 +92,13 @@ class OpenCodeWatcherTest(unittest.TestCase):
         now = int(time.time() * 1000)
         conn = sqlite3.connect(self.db_path)
         conn.executemany(
-            "INSERT INTO session_v2 VALUES (?, 'ses_lead', ?, ?, ?, ?, ?)",
+            "INSERT INTO session_v2 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [
-                ("ses_a", "implementer", now, now - 5000, None, now),
-                ("ses_b", "brief-writer", now - 5000, now, "failed", now),
-                ("ses_c", "implementer", now, now - 5000, None, now),
+                ("ses_lead", None, "lead", now - 2000, now - 1000, "succeeded", now, 10000, 1500, 500, 80000),
+                ("ses_a_bw", "ses_lead", "brief-writer", now - 8000, now - 6000, "succeeded", now - 6000, 20000, 2000, 1000, 100000),
+                ("ses_a", "ses_lead", "implementer", now, now - 5000, None, now, 50000, 6000, 4000, 250000),
+                ("ses_b", "ses_lead", "brief-writer", now - 5000, now, "failed", now, 8000, 900, 200, 40000),
+                ("ses_c", "ses_lead", "implementer", now - 4000, now - 2000, "succeeded", now, 30000, 3500, 1500, 120000),
             ],
         )
         conn.executemany(
@@ -120,8 +128,19 @@ class OpenCodeWatcherTest(unittest.TestCase):
         # Lane B surfaced error outcome
         self.assertEqual(lanes["B"]["activity"], "session error")
         self.assertEqual(lanes["B"]["state"], "b")
-        # Lane C is terminal (d) and was untouched
+        # Lane C is terminal (d) so it gets no pulse, but still gets final token usage
         self.assertNotIn("activity", lanes["C"])
+        # All 5 sessions (lead + past brief-writer + active A/B + terminal C) recorded in usage
+        self.assertEqual(set(doc["usage"].keys()), {"ses_lead", "ses_a_bw", "ses_a", "ses_b", "ses_c"})
+        self.assertEqual(doc["usage"]["ses_lead"]["lane"], "LEAD")
+        self.assertEqual(doc["usage"]["ses_a_bw"]["lane"], "A")
+        self.assertEqual(doc["usage"]["ses_a"]["in"], 50000)
+        self.assertEqual(doc["usage"]["ses_c"]["out"], 3500)
+        idx = json.loads((self.state / "batches.json").read_text())
+        self.assertEqual(
+            idx["batches"][0]["tokens"],
+            {"in": 118000, "out": 13900, "cache": 590000, "reasoning": 7200},
+        )
 
         # Update lane A to an edit tool call and re-poll -> basename only, no full path
         conn = sqlite3.connect(self.db_path)

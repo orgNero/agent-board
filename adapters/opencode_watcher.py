@@ -26,6 +26,7 @@ import time
 DEFAULT_DB = pathlib.Path.home() / ".local/share/opencode/opencode.db"
 TERMINAL_STATES = frozenset({"d", "e", "x"})
 STALE_MS = 12 * 3600 * 1000
+RECENT_DONE_MS = 10 * 60 * 1000
 HEARTBEAT_REFRESH_SEC = 30.0
 BLOCKED_DIRS = frozenset({"briefs", "worktrees", "__pycache__"})
 
@@ -176,14 +177,29 @@ def classify_session(sess_row, part_row):
     return "working", False, max(time_upd, part_upd)
 
 
-def active_lane_targets(state_dir):
-    """Return list of (batch_id, lane_id, session_id) for open, non-terminal lanes."""
+def _load_sessions_map(state_dir):
+    try:
+        raw = json.loads((state_dir / "sessions.json").read_text())
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def collect_targets(state_dir):
+    """Return (pulse_targets, usage_targets, existing_usage) across active & recently done runs."""
     now_ms = int(time.time() * 1000)
-    targets = []
+    sess_by_batch = {}
+    for sid, bid in _load_sessions_map(state_dir).items():
+        sess_by_batch.setdefault(bid, []).append(sid)
+
+    pulse_targets = []
+    usage_targets = []
+    existing_usage = {}
     try:
         entries = list(state_dir.iterdir())
     except OSError:
-        return targets
+        return pulse_targets, usage_targets, existing_usage
+
     for entry in entries:
         if not entry.is_dir() or entry.name.startswith(".") or entry.name in BLOCKED_DIRS:
             continue
@@ -194,24 +210,50 @@ def active_lane_targets(state_dir):
             doc = json.loads(sp.read_text())
         except (OSError, ValueError):
             continue
-        if not isinstance(doc, dict) or doc.get("done"):
+        if not isinstance(doc, dict):
             continue
-        if (now_ms - (doc.get("ts") or 0)) >= STALE_MS:
+        ts = doc.get("ts") or 0
+        done = bool(doc.get("done"))
+        is_live = (not done) and ((now_ms - ts) < STALE_MS)
+        is_recent_done = done and ((now_ms - ts) < RECENT_DONE_MS)
+        if not is_live and not is_recent_done:
             continue
+
         bid = doc.get("batch") or entry.name
+        smap = {}
+        for lsid in sess_by_batch.get(bid, []):
+            smap[lsid] = "LEAD"
         for lane in doc.get("lanes") or []:
-            if lane.get("state") in TERMINAL_STATES:
-                continue
+            lid = lane.get("id", "")
+            for ev in lane.get("history") or []:
+                ch = ev.get("changes")
+                if isinstance(ch, dict) and ch.get("session"):
+                    smap[ch["session"]] = lid
             sid = (lane.get("session") or "").strip()
             if sid:
-                targets.append((bid, lane["id"], sid))
-    return targets
+                smap[sid] = lid
+                if is_live and lane.get("state") not in TERMINAL_STATES:
+                    pulse_targets.append((bid, lid, sid))
+        for sid, lid in smap.items():
+            usage_targets.append((bid, lid, sid))
+        usage_doc = doc.get("usage")
+        if isinstance(usage_doc, dict):
+            for sid, rec in usage_doc.items():
+                if isinstance(rec, dict):
+                    existing_usage[(bid, sid)] = (
+                        int(rec.get("in") or 0),
+                        int(rec.get("out") or 0),
+                        int(rec.get("cache") or 0),
+                        int(rec.get("reasoning") or 0),
+                    )
+    return pulse_targets, usage_targets, existing_usage
 
 
-def query_sessions(db_path, session_ids):
-    """Read-only SQLite lookup of session_v2 + latest session_part per session_id."""
+def query_sessions(db_path, session_ids, part_sids=None):
+    """Read-only SQLite lookup of session_v2 (+ latest session_part for part_sids)."""
     if not session_ids or not db_path.is_file():
         return {}
+    want_parts = set(part_sids) if part_sids is not None else set(session_ids)
     uri = f"file:{db_path}?mode=ro"
     conn = sqlite3.connect(uri, uri=True, timeout=0.5)
     conn.row_factory = sqlite3.Row
@@ -220,53 +262,74 @@ def query_sessions(db_path, session_ids):
         out = {}
         for sid in session_ids:
             sess = cur.execute(
-                "SELECT id, time_busy, time_idle, idle_outcome, time_updated "
+                "SELECT id, time_busy, time_idle, idle_outcome, time_updated, "
+                "tokens_input, tokens_output, tokens_reasoning, tokens_cache_read "
                 "FROM session_v2 WHERE id = ?",
                 (sid,),
             ).fetchone()
             if not sess:
                 continue
-            part = cur.execute(
-                "SELECT type, time_updated, data FROM session_part "
-                "WHERE session_id = ? ORDER BY time_updated DESC, ordinal DESC LIMIT 1",
-                (sid,),
-            ).fetchone()
+            part = None
+            if sid in want_parts:
+                part = cur.execute(
+                    "SELECT type, time_updated, data FROM session_part "
+                    "WHERE session_id = ? ORDER BY time_updated DESC, ordinal DESC LIMIT 1",
+                    (sid,),
+                ).fetchone()
             out[sid] = (sess, part)
         return out
     finally:
         conn.close()
 
 
-def send_pulse(board_bin, state_dir, batch, lane, sid, activity):
+def _clean_env(state_dir):
     env = {
         k: v for k, v in os.environ.items()
         if k not in ("AGENT_BOARD_SESSION_ID", "OPENCODE_SESSION_ID",
                      "CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "BOARD_BATCH")
     }
     env["AGENT_BOARD_DIR"] = str(state_dir)
+    return env
+
+
+def send_pulse(board_bin, state_dir, batch, lane, sid, activity):
     subprocess.run(
         [sys.executable, str(board_bin), "pulse",
          "--batch", batch, "--lane", lane, "--session", sid, activity],
-        env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+        env=_clean_env(state_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
     )
 
 
-def poll_once(board_bin, state_dir, db_path, cache):
-    targets = active_lane_targets(state_dir)
-    active_keys = set()
-    if not targets:
+def send_usage(board_bin, state_dir, batch, lane, sid, tok_in, tok_out, tok_cache, tok_reasoning):
+    subprocess.run(
+        [sys.executable, str(board_bin), "usage",
+         "--batch", batch, "--lane", lane, "--session", sid,
+         "--in", str(tok_in), "--out", str(tok_out),
+         "--cache", str(tok_cache), "--reasoning", str(tok_reasoning)],
+        env=_clean_env(state_dir), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+    )
+
+
+def poll_once(board_bin, state_dir, db_path, cache, usage_cache=None):
+    if usage_cache is None:
+        usage_cache = {}
+    pulse_targets, usage_targets, existing_usage = collect_targets(state_dir)
+    if not pulse_targets and not usage_targets:
         cache.clear()
+        usage_cache.clear()
         return 0
 
-    unique_sids = sorted({sid for _, _, sid in targets})
+    pulse_sids = {sid for _, _, sid in pulse_targets}
+    all_sids = sorted(pulse_sids | {sid for _, _, sid in usage_targets})
     try:
-        snap = query_sessions(db_path, unique_sids)
+        snap = query_sessions(db_path, all_sids, part_sids=pulse_sids)
     except sqlite3.Error:
         return 0
 
     now_mono = time.monotonic()
     sent = 0
-    for bid, lid, sid in targets:
+    active_keys = set()
+    for bid, lid, sid in pulse_targets:
         key = (bid, lid, sid)
         active_keys.add(key)
         row_pair = snap.get(sid)
@@ -288,9 +351,36 @@ def poll_once(board_bin, state_dir, db_path, cache):
             cache[key] = (activity, db_upd, now_mono)
             sent += 1
 
+    active_usage_keys = set()
+    for bid, lid, sid in usage_targets:
+        ukey = (bid, sid)
+        active_usage_keys.add(ukey)
+        row_pair = snap.get(sid)
+        if not row_pair:
+            continue
+        sess_row = row_pair[0]
+        tup = (
+            int(sess_row["tokens_input"] or 0),
+            int(sess_row["tokens_output"] or 0),
+            int(sess_row["tokens_cache_read"] or 0),
+            int(sess_row["tokens_reasoning"] or 0),
+        )
+        if tup == (0, 0, 0, 0):
+            continue
+        known = usage_cache.get(ukey) or existing_usage.get(ukey)
+        if tup != known:
+            send_usage(board_bin, state_dir, bid, lid, sid, *tup)
+            usage_cache[ukey] = tup
+            sent += 1
+        elif ukey not in usage_cache:
+            usage_cache[ukey] = tup
+
     for stale_key in list(cache.keys()):
         if stale_key not in active_keys:
             del cache[stale_key]
+    for stale_ukey in list(usage_cache.keys()):
+        if stale_ukey not in active_usage_keys:
+            del usage_cache[stale_ukey]
     return sent
 
 
@@ -320,9 +410,10 @@ def cmd_run(args):
     board_bin, state_dir = resolve_board_and_state(opts["board"])
     db_path = pathlib.Path(opts["db"]).expanduser()
     cache = {}
+    usage_cache = {}
     if opts["once"]:
-        n = poll_once(board_bin, state_dir, db_path, cache)
-        print(f"pulsed {n} lane(s)")
+        n = poll_once(board_bin, state_dir, db_path, cache, usage_cache)
+        print(f"updated {n} item(s)")
         return
 
     pid_file = _pid_file(state_dir)
@@ -335,7 +426,7 @@ def cmd_run(args):
     signal.signal(signal.SIGINT, _stop)
     try:
         while True:
-            poll_once(board_bin, state_dir, db_path, cache)
+            poll_once(board_bin, state_dir, db_path, cache, usage_cache)
             time.sleep(opts["interval"])
     finally:
         try:

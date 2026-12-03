@@ -39,6 +39,11 @@ tr.hist-row td{padding:0;background:#0e1015;border-bottom:1px solid #242935}
 .act{margin-top:3px;font-size:11px;color:#8b93a1;max-width:28ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .act .hb{color:#5d6472;margin-left:5px}
 .act .hb.warn{color:#f5c451}
+.tok{white-space:nowrap;font-size:12px;color:#aeb6c4}
+.tok-in{color:#9aa3b2}
+.tok-out{color:#c7d2e4}
+.tok-sep{color:#4d5462;margin:0 2px}
+.tok-chip{font-size:11px;color:#8b93a1;margin-left:4px}
 .items{color:#aeb6c4}
 .repo-tag{display:inline-block;font-size:10px;color:#8fb7ff;background:#1c2536;border-radius:4px;padding:0 5px;margin:0 5px 3px 0;vertical-align:1px;white-space:nowrap}
 .repo-tag.shared{color:#f5c451;background:#3a2f16;border:1px solid #594720}
@@ -206,13 +211,51 @@ function fmtDur(ms){
 function badge(st){
   return `<span class="b s-${esc(st)}">${esc(LBL[st]||st)}</span>`;
 }
-function fmtChange(k,v){
+function fmtTok(n){
+  const v=Number(n)||0;
+  if(v>=1e6) return (v/1e6).toFixed(v>=10e6?1:2).replace(/\.0+$/,'')+'M';
+  if(v>=1e3) return (v/1e3).toFixed(v>=100e3?0:1).replace(/\.0$/,'')+'k';
+  return String(v);
+}
+function sumUsage(doc,laneId){
+  const u=doc&&doc.usage;
+  if(!u||typeof u!=='object') return null;
+  let tin=0, tout=0, tcache=0, treas=0, count=0;
+  Object.entries(u).forEach(([sid,rec])=>{
+    if(!rec||typeof rec!=='object') return;
+    if(laneId!==undefined&&rec.lane!==laneId) return;
+    tin+=Number(rec.in)||0;
+    tout+=Number(rec.out)||0;
+    tcache+=Number(rec.cache)||0;
+    treas+=Number(rec.reasoning)||0;
+    count++;
+  });
+  if(!count||(tin===0&&tout===0&&tcache===0&&treas===0)) return null;
+  return {in:tin,out:tout,cache:tcache,reasoning:treas,sessions:count};
+}
+function tokTitle(tok,extra){
+  if(!tok) return '';
+  const parts=[`in: ${tok.in.toLocaleString()}`, `out: ${tok.out.toLocaleString()}`];
+  if(tok.cache) parts.push(`cache read: ${tok.cache.toLocaleString()}`);
+  if(tok.reasoning) parts.push(`reasoning: ${tok.reasoning.toLocaleString()}`);
+  if(tok.sessions>1) parts.push(`${tok.sessions} sessions`);
+  if(extra) parts.push(extra);
+  return parts.join(' · ');
+}
+function tokensCell(tok,extra){
+  if(!tok) return '<span class="dim">—</span>';
+  return `<span class="tok" title="${esc(tokTitle(tok,extra))}"><span class="tok-in">${esc(fmtTok(tok.in))}</span><span class="tok-sep">/</span><span class="tok-out">${esc(fmtTok(tok.out))}</span></span>`;
+}
+function fmtChange(k,v,doc){
   if(v==='') return `<span class="hist-kv"><span class="hist-k">${esc(k)}</span><span class="dim">(cleared)</span></span>`;
   let val;
   if(k==='brief') val=briefCell({brief:v});
   else if(k==='worktree') val=wtCell({worktree:v});
-  else if(k==='session') val=sessionBtn(v);
-  else val=esc(v);
+  else if(k==='session'){
+    const u=doc&&doc.usage&&doc.usage[v];
+    const uHtml=u?`<span class="tok-chip" title="${esc(tokTitle(u))}">(${esc(fmtTok(u.in))}/${esc(fmtTok(u.out))})</span>`:'';
+    val=sessionBtn(v)+uHtml;
+  }else val=esc(v);
   return `<span class="hist-kv"><span class="hist-k">${esc(k)}</span>${val}</span>`;
 }
 function historyRow(l,s){
@@ -237,7 +280,7 @@ function historyRow(l,s){
         main=`${badge(ev.state)} <span class="dim">updated</span>`;
       }
       const ch=ev.changes&&typeof ev.changes==='object'
-        ? Object.entries(ev.changes).map(([k,v])=>fmtChange(k,v)).join('')
+        ? Object.entries(ev.changes).map(([k,v])=>fmtChange(k,v,s)).join('')
         : '';
       return `<li class="hist-item"><span class="hist-t">${esc(t)}</span>`+
         `<span class="hist-dur">${esc(dur)}</span>${main}`+
@@ -252,13 +295,14 @@ function historyRow(l,s){
       (items?`<ul class="hist-list">${items}</ul>`:'')+
       `<div class="dim" style="font-size:12px${items?';margin-top:6px':''}">No event history recorded for this lane (legacy batch).</div>`;
   }
-  return `<tr class="hist-row" data-hist="${esc(l.id)}"><td colspan="9"><div class="hist-box">${body}</div></td></tr>`;
+  return `<tr class="hist-row" data-hist="${esc(l.id)}"><td colspan="10"><div class="hist-box">${body}</div></td></tr>`;
 }
 function laneTableRows(s,multiRepo,batchKey){
   const lanes=s.lanes||[];
   return lanes.map(l=>{
     const key=batchKey?batchKey+':'+l.id:l.id;
     const isOpen=openLanes.has(key);
+    const ltok=sumUsage(s,l.id);
     return `<tr class="lane-row${isOpen?' open':''}" data-lane-key="${esc(key)}" tabindex="0" aria-expanded="${isOpen?'true':'false'}">
 <td class="id"><span class="chev">${isOpen?'▾':'▸'}</span>${esc(l.id)}</td>
 <td class="items">${itemsCell(l,s,multiRepo)}</td>
@@ -268,9 +312,10 @@ function laneTableRows(s,multiRepo,batchKey){
 <td>${wtCell(l)}</td>
 <td class="ev">${esc(l.evidence||'—')}</td>
 <td class="note">${esc(l.note||'')}</td>
+<td>${tokensCell(ltok)}</td>
 <td>${sessionCell(l)}</td>
 </tr>`+(isOpen?historyRow(l,s):'');
-  }).join('')||'<tr><td colspan="9" class="dim">no lanes</td></tr>';
+  }).join('')||'<tr><td colspan="10" class="dim">no lanes</td></tr>';
 }
 
 const openLanes=new Set();
@@ -283,8 +328,8 @@ function initSingleBatch(batch){
   document.getElementById('root').innerHTML=`
 <div class="wrap">
 <table>
-<thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th>Session</th></tr></thead>
-<tbody id="rows"><tr><td colspan="9" class="dim">waiting for status.json…</td></tr></tbody>
+<thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th title="input / output tokens">Tokens</th><th>Session</th></tr></thead>
+<tbody id="rows"><tr><td colspan="10" class="dim">waiting for status.json…</td></tr></tbody>
 </table>
 </div>
 <div class="sec">
@@ -317,7 +362,7 @@ function initSingleBatch(batch){
         lastState=null;
         document.getElementById('meta').innerHTML='<span class="stale">no status.json for '+esc(batch)+'</span>';
         document.getElementById('age').textContent='';
-        document.getElementById('rows').innerHTML='<tr><td colspan="9" class="dim">waiting…</td></tr>';
+        document.getElementById('rows').innerHTML='<tr><td colspan="10" class="dim">waiting…</td></tr>';
       }
       return;
     }
@@ -338,9 +383,14 @@ function initSingleBatch(batch){
     const titleSuffix=s.title?' — '+s.title:'';
     document.title=(s.batch||'')+(s.done?' ✓':'')+' '+lanes.map(l=>l.id+':'+l.state).join(' ');
     document.getElementById('title').innerHTML=kindBadge(kind)+esc((s.batch||batch)+titleSuffix+(s.done?' · complete':''));
-    document.getElementById('meta').innerHTML=lastMulti
-      ? repoKeys.map(r=>esc(r)+(repos[r]?' ('+esc(repos[r])+')':'')).join(' · ')+' · updated '
-      : esc(s.repo||'—')+' · base '+esc(s.base||'—')+' · updated ';
+    const totTok=sumUsage(s);
+    const leadTok=sumUsage(s,'LEAD');
+    const tokSeg=totTok
+      ? ` · tokens <span class="tok" title="${esc(tokTitle(totTok,leadTok?`lead: ${fmtTok(leadTok.in)}/${fmtTok(leadTok.out)}`:''))}">${esc(fmtTok(totTok.in))} in / ${esc(fmtTok(totTok.out))} out</span>`
+      : '';
+    document.getElementById('meta').innerHTML=(lastMulti
+      ? repoKeys.map(r=>esc(r)+(repos[r]?' ('+esc(repos[r])+')':'')).join(' · ')
+      : esc(s.repo||'—')+' · base '+esc(s.base||'—'))+tokSeg+' · updated ';
     renderSingle();
     const d=s.decisions||[];
     document.getElementById('decisions').innerHTML=d.length
@@ -390,6 +440,7 @@ function initMonitor(){
       states,
       note:lanes.length===1?(lanes[0].note||''):(b.note||''),
       evidence:lanes.length===1?(lanes[0].evidence||''):(b.evidence||''),
+      tokens:sumUsage(doc)||b.tokens||null,
       _doc:doc,
     };
   }
@@ -433,25 +484,28 @@ function initMonitor(){
   function teamDrawer(b){
     const doc=b._doc||detailCache.get(b.batch)?.doc;
     if(!doc){
-      return `<tr class="team-drawer"><td colspan="7"><div class="drawer-box"><span class="dim">loading ${esc(b.batch)}…</span></div></td></tr>`;
+      return `<tr class="team-drawer"><td colspan="8"><div class="drawer-box"><span class="dim">loading ${esc(b.batch)}…</span></div></td></tr>`;
     }
     const repos=(doc.repos&&Object.keys(doc.repos).length)?doc.repos:(doc.repo?{[doc.repo]:doc.base||''}:{});
     const repoKeys=Object.keys(repos);
     const multi=repoKeys.length>1;
     const baseDesc=repoKeys.map(r=>esc(r)+(repos[r]?' @ '+esc(repos[r]):'')).join(' · ')||'—';
+    const dTok=sumUsage(doc);
+    const lTok=sumUsage(doc,'LEAD');
+    const tokBar=dTok?` · tokens ${esc(fmtTok(dTok.in))} in / ${esc(fmtTok(dTok.out))} out`+(lTok?` (lead ${esc(fmtTok(lTok.in))}/${esc(fmtTok(lTok.out))})`:''):'';
     const decs=doc.decisions||[];
     const notes=doc.notes||[];
     const metaHtml=(decs.length||notes.length)?`<div class="drawer-meta">
       ${decs.length?`<div><h3>Decisions (${decs.length})</h3><ul>${decs.map(x=>`<li><span class="t">${esc(x.t)}</span>${x.lane?'<b>'+esc(x.lane)+'</b> · ':''}${esc(x.text)}</li>`).join('')}</ul></div>`:''}
       ${notes.length?`<div><h3>Standing notes (${notes.length})</h3><ul>${notes.map(x=>`<li>${esc(x.text)}</li>`).join('')}</ul></div>`:''}
     </div>`:'';
-    return `<tr class="team-drawer"><td colspan="7"><div class="drawer-box">
+    return `<tr class="team-drawer"><td colspan="8"><div class="drawer-box">
       <div class="drawer-bar">
-        <span>${baseDesc}</span>
+        <span>${baseDesc}${tokBar}</span>
         <a href="/?batch=${encodeURIComponent(b.batch)}">open full board ↗</a>
       </div>
       <div class="wrap"><table>
-        <thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th>Session</th></tr></thead>
+        <thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th title="input / output tokens">Tokens</th><th>Session</th></tr></thead>
         <tbody>${laneTableRows(doc,multi,b.batch)}</tbody>
       </table></div>
       ${metaHtml}
@@ -476,12 +530,13 @@ function initMonitor(){
 <td>${reposHtml}</td>
 <td>${laneSummaryCell(b)}</td>
 <td class="items-cell" title="${esc(itemsText)}">${esc(itemsText)}</td>
+<td>${tokensCell(b.tokens)}</td>
 <td style="white-space:nowrap"><span class="dim">${esc(b.updated||'—')}</span> <span class="${updStale?'stale':'dim'}" data-ago="${b.ts||0}" data-live="${live?1:0}">${esc(ago(b.ts))}</span></td>
 <td style="white-space:nowrap">${leads}</td>
 </tr>`+(isOpen?teamDrawer(b):'');
     }).join('');
     return `<div class="wrap"><table>
-<thead><tr><th>Run</th><th>Status</th><th>Repos</th><th>Lanes / Activity</th><th>Items / Task</th><th>Updated</th><th>Session</th></tr></thead>
+<thead><tr><th>Run</th><th>Status</th><th>Repos</th><th>Lanes / Activity</th><th>Items / Task</th><th title="input / output tokens">Tokens</th><th>Updated</th><th>Session</th></tr></thead>
 <tbody>${rows}</tbody>
 </table></div>`;
   }
@@ -498,7 +553,7 @@ function initMonitor(){
 
     const sig=JSON.stringify([
       lastIndex.ts,
-      batches.map(b=>[b.batch,b.kind,b.ts,b.done,b.lane_count,b.states,b.note]),
+      batches.map(b=>[b.batch,b.kind,b.ts,b.done,b.lane_count,b.states,b.note,b.tokens]),
       [...openTeams].sort(),
       [...openLanes].sort(),
       completedOpen,
@@ -514,9 +569,16 @@ function initMonitor(){
     const repoOwners=new Map(), itemOwners=new Map();
     const totals={b:0,w:0,r:0,v:0,q:0,d:0,x:0,e:0};
     const kindCounts={team:0,ship:0,agent:0};
+    const activeTok={in:0,out:0,cache:0,reasoning:0};
     active.forEach(b=>{
       const k=b.kind||'team';
       if(k in kindCounts) kindCounts[k]++;
+      if(b.tokens){
+        activeTok.in+=Number(b.tokens.in)||0;
+        activeTok.out+=Number(b.tokens.out)||0;
+        activeTok.cache+=Number(b.tokens.cache)||0;
+        activeTok.reasoning+=Number(b.tokens.reasoning)||0;
+      }
       Object.keys(b.repos||{}).forEach(r=>{
         if(!repoOwners.has(r)) repoOwners.set(r,[]);
         repoOwners.get(r).push(b);
@@ -547,6 +609,9 @@ function initMonitor(){
         kpis.push(`<div class="kpi-card">${badge(k)}<span class="kpi-num">${totals[k]}</span></div>`);
       }
     });
+    if(activeTok.in||activeTok.out){
+      kpis.push(`<div class="kpi-card" title="${esc(tokTitle(activeTok))}"><span class="dim">tokens</span><span class="kpi-num">${esc(fmtTok(activeTok.in))}</span><span class="dim">/</span><span class="kpi-num">${esc(fmtTok(activeTok.out))}</span></div>`);
+    }
     const allCounts={all:batches.length,team:0,ship:0,agent:0};
     batches.forEach(b=>{const k=b.kind||'team'; if(k in allCounts) allCounts[k]++;});
     const flts=[['all','All'],['team','Teams'],['ship','Ship'],['agent','Agents']].map(([k,lbl])=>

@@ -16,7 +16,8 @@ agents in one workspace monitor (http://127.0.0.1:<port>/).
   board agent update [--batch B] [--state S] [--note T] [--evidence E] [--items "..."] [--repo R] [--branch BR] [--worktree P]
   board agent done [--batch B] [--evidence E] [--note T]
   board agent fail [--batch B] [--note T] [--evidence E]
-  board pulse [--batch B] [--lane L] [--session S] "<activity>"  # session-locked child heartbeat/progress
+  board pulse [--batch B] [--lane L] [--session S] [--tokens-in N --tokens-out N] "<activity>"
+  board usage [--batch B] [--lane L] [--session S] --in N --out N [--cache N] [--reasoning N]
   board use <batch>                            # bind an unbound session to a batch
   board --batch <id> ...                       # explicit batch target (safe for subagents)
   board A=r:th-022-029 C=d:81243ff             # lane=state[:evidence[:branch]]
@@ -195,6 +196,49 @@ def batch_owners(batch):
     return sorted(sid for sid, b in bindings().items() if b == batch)
 
 
+def _batch_session_lanes(batch, doc):
+    """Map every session ID belonging to `batch` -> lane ID (or 'LEAD')."""
+    smap = {}
+    for sid in batch_owners(batch):
+        smap[sid] = "LEAD"
+    for lane in doc.get("lanes") or []:
+        lid = lane.get("id", "")
+        for ev in lane.get("history") or []:
+            ch = ev.get("changes")
+            if isinstance(ch, dict) and ch.get("session"):
+                smap[ch["session"]] = lid
+        if lane.get("session"):
+            smap[lane["session"]] = lid
+    return smap
+
+
+def _sum_usage(doc):
+    usage = doc.get("usage")
+    if not isinstance(usage, dict) or not usage:
+        return None
+    tin = tout = tcache = treas = 0
+    for rec in usage.values():
+        if not isinstance(rec, dict):
+            continue
+        tin += int(rec.get("in") or 0)
+        tout += int(rec.get("out") or 0)
+        tcache += int(rec.get("cache") or 0)
+        treas += int(rec.get("reasoning") or 0)
+    if tin == 0 and tout == 0 and tcache == 0 and treas == 0:
+        return None
+    return {"in": tin, "out": tout, "cache": tcache, "reasoning": treas}
+
+
+def _parse_nonneg_int(flag, val):
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        die(f"{flag} needs a non-negative integer, got {val!r}")
+    if n < 0:
+        die(f"{flag} must be >= 0, got {n}")
+    return n
+
+
 def rebuild_index():
     """Atomically write workspace-wide .team-status/batches.json (caller holds lock)."""
     now_ms = int(time.time() * 1000)
@@ -215,7 +259,7 @@ def rebuild_index():
         title = doc.get("title") or ""
         first_note = lanes[0].get("note", "") if len(lanes) == 1 else ""
         first_ev = lanes[0].get("evidence", "") if len(lanes) == 1 else ""
-        rows.append({
+        row = {
             "batch": doc.get("batch") or bid,
             "kind": kind,
             "title": title,
@@ -232,7 +276,11 @@ def rebuild_index():
             "note": first_note,
             "evidence": first_ev,
             "lead_sessions": sorted(by_batch.get(bid, [])),
-        })
+        }
+        tok = _sum_usage(doc)
+        if tok:
+            row["tokens"] = tok
+        rows.append(row)
     payload = {
         "ts": now_ms,
         "updated": time.strftime("%H:%M"),
@@ -685,11 +733,28 @@ def cmd_agent(a):
     print(f"{batch} A={lane['state']}{suffix}")
 
 
+def _record_usage(doc, sid, lane_id, now, tok_in, tok_out, tok_cache=0, tok_reasoning=0):
+    usage = doc.setdefault("usage", {})
+    prev = usage.get(sid) if isinstance(usage.get(sid), dict) else {}
+    rec = {
+        "in": tok_in,
+        "out": tok_out,
+        "cache": tok_cache,
+        "reasoning": tok_reasoning,
+        "lane": lane_id or prev.get("lane") or "LEAD",
+        "at": now,
+    }
+    changed = any(prev.get(k) != rec[k] for k in ("in", "out", "cache", "reasoning", "lane"))
+    usage[sid] = rec
+    return changed
+
+
 def cmd_pulse(a):
     """Session-locked child heartbeat/progress update (never alters canonical state)."""
     batch_opt = ""
     lane_opt = ""
     session_opt = ""
+    tok = {}
     parts = []
     i = 0
     while i < len(a):
@@ -702,8 +767,11 @@ def cmd_pulse(a):
         elif a[i] == "--session" and i + 1 < len(a):
             session_opt = a[i + 1]
             i += 2
+        elif a[i] in ("--tokens-in", "--tokens-out", "--tokens-cache", "--tokens-reasoning") and i + 1 < len(a):
+            tok[a[i][len("--tokens-"):]] = _parse_nonneg_int(a[i], a[i + 1])
+            i += 2
         elif a[i].startswith("--"):
-            die(f"unknown pulse flag {a[i]!r}; use [--batch B] [--lane L] [--session S] \"<activity>\"")
+            die(f"unknown pulse flag {a[i]!r}; use [--batch B] [--lane L] [--session S] [--tokens-in N --tokens-out N] \"<activity>\"")
         else:
             parts.append(a[i])
             i += 1
@@ -774,8 +842,94 @@ def cmd_pulse(a):
             drop = set(pulse_indices[:-MAX_PULSE_HISTORY])
             lane["history"] = [ev for idx, ev in enumerate(hist) if idx not in drop]
 
-    save(p, d, update_index=False)
+    usage_changed = False
+    if tok:
+        usage_changed = _record_usage(
+            d, sid, lane["id"], now,
+            tok.get("in", 0), tok.get("out", 0),
+            tok.get("cache", 0), tok.get("reasoning", 0),
+        )
+    save(p, d, update_index=usage_changed)
     print(f"pulse {batch}/{lane['id']}: {text}")
+
+
+def cmd_usage(a):
+    """Record session-keyed token usage for a batch/lane (harness-agnostic primitive)."""
+    batch_opt = ""
+    lane_opt = ""
+    session_opt = ""
+    tok = {}
+    i = 0
+    while i < len(a):
+        if a[i] == "--batch" and i + 1 < len(a):
+            batch_opt = a[i + 1]
+            i += 2
+        elif a[i] == "--lane" and i + 1 < len(a):
+            lane_opt = a[i + 1]
+            i += 2
+        elif a[i] == "--session" and i + 1 < len(a):
+            session_opt = a[i + 1]
+            i += 2
+        elif a[i] in ("--in", "--out", "--cache", "--reasoning") and i + 1 < len(a):
+            tok[a[i][2:]] = _parse_nonneg_int(a[i], a[i + 1])
+            i += 2
+        else:
+            die(f"unknown usage argument {a[i]!r}; use [--batch B] [--lane L] [--session S] --in N --out N [--cache N] [--reasoning N]")
+
+    if "in" not in tok or "out" not in tok:
+        die("usage needs both --in N and --out N")
+
+    env_sid = session_id()
+    if env_sid and session_opt and session_opt != env_sid:
+        die(f"usage rejected: --session {session_opt!r} does not match caller session {env_sid!r}")
+    sid = env_sid or session_opt
+    if not sid:
+        die("usage requires a session id (set AGENT_BOARD_SESSION_ID / harness env, or pass --session from an adapter)")
+
+    lock()
+    if batch_opt:
+        p, d = load(batch_opt)
+        batch = batch_opt
+        smap = _batch_session_lanes(batch, d)
+        if sid not in smap:
+            die(f"usage rejected: session {sid!r} does not belong to batch {batch!r}")
+        resolved_lane = lane_opt or smap[sid]
+    else:
+        hits = []
+        for bid, doc in iter_batches():
+            smap = _batch_session_lanes(bid, doc)
+            if sid in smap:
+                hits.append((bid, lane_opt or smap[sid]))
+        if not hits:
+            die(f"usage rejected: session {sid!r} does not belong to any known batch")
+        if len(hits) > 1:
+            # Prefer live batch if uniquely live; otherwise require --batch
+            live_hits = [(b, l) for b, l in hits if is_live_batch(load(b)[1])]
+            if len(live_hits) == 1:
+                hits = live_hits
+            else:
+                die(f"usage rejected: session {sid!r} belongs to multiple batches ({', '.join(b for b, _ in hits)}); pass --batch")
+        batch, resolved_lane = hits[0]
+        p, d = load(batch)
+
+    if resolved_lane != "LEAD":
+        lane_or_die(d, resolved_lane)
+
+    now = int(time.time() * 1000)
+    changed = _record_usage(
+        d, sid, resolved_lane, now,
+        tok["in"], tok["out"], tok.get("cache", 0), tok.get("reasoning", 0),
+    )
+    if changed:
+        # Preserve batch ts if already done so final usage sync doesn't resurrect stale/done age
+        if d.get("done"):
+            tmp = p.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n")
+            tmp.replace(p)
+            rebuild_index()
+        else:
+            save(p, d, update_index=True)
+    print(f"usage {batch}/{resolved_lane} ({sid}): in={tok['in']} out={tok['out']}")
 
 
 def cmd_use(a):
@@ -1269,6 +1423,8 @@ def main(argv):
         return cmd_agent(argv[1:])
     if argv[0] == "pulse":
         return cmd_pulse(argv[1:])
+    if argv[0] == "usage":
+        return cmd_usage(argv[1:])
     if argv[0] == "use":
         return cmd_use(argv[1:])
     if argv[0] == "check":

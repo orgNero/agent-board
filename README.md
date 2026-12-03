@@ -169,7 +169,21 @@ For OpenCode users who want live mid-run subagent pulses with **zero prompt chan
 /path/to/agent-board/adapters/opencode_watcher.py stop   --board <workspace>/.team-status/board
 ```
 
-It polls only active, non-terminal lanes that have a `session` recorded, classifies tool calls into short secret-free milestones (`reading <file>`, `editing <file>`, `running tests`, `running lint gate`, `thinking`, `session error`), and feeds them through `board pulse`.
+It polls only active, non-terminal lanes that have a `session` recorded, classifies tool calls into short secret-free milestones (`reading <file>`, `editing <file>`, `running tests`, `running lint gate`, `thinking`, `session error`), feeds them through `board pulse`, and syncs live `in` / `out` / `cache` / `reasoning` token counts via `board usage`.
+
+### 6. Token Usage Tracking (`in / out`)
+
+`agent-board` tracks cumulative input/output (plus optional cache-read and reasoning) tokens per session, rolling them up per lane (summing across brief-writer + implementer + fix passes without double-counting), per run, and across active runs on the Workspace Monitor.
+
+> **Harness-agnosticism note:** The `board usage` / `board pulse --tokens-*` CLI, `status.json` schema, and dashboard UI are **harness-agnostic**. However, **automatic zero-token collection is NOT harness-agnostic** — it currently ships only for **OpenCode** via `adapters/opencode_watcher.py` (which reads `session_v2.tokens_*` from OpenCode's local SQLite DB). Other harnesses (Claude Code, Codex, custom orchestrators) must call `board usage` from their own hook or log parser to populate token counts.
+
+```bash
+# Push token totals for any session belonging to a batch (child lane or LEAD)
+.team-status/board usage --batch <id> --session <sid> --in 125000 --out 8400 --cache 900000 --reasoning 12000
+
+# Or attach token totals directly to a child pulse
+.team-status/board pulse --tokens-in 42000 --tokens-out 3100 "running tests"
+```
 
 ---
 
