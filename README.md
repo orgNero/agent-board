@@ -141,6 +141,21 @@ For ad-hoc sessions (default `build` agent, debugging sessions, standalone scrip
 .team-status/board agent fail --note "<blocker>"
 ```
 
+### 5. Optional Child Heartbeats (`board pulse`)
+
+Canonical lane states (`q/b/w/r/v/d/x/e`) stay strictly parent-owned so subagents can never mark themselves done prematurely or hijack another lane. For mid-run visibility, a subagent — or a zero-token harness hook (e.g. Claude Code `PostToolUse` or an OpenCode plugin) — can emit a session-locked heartbeat:
+
+```bash
+# Auto-discovers batch + lane by caller session ID env var
+.team-status/board pulse "running pytest on parser"
+
+# Or from an external harness hook/watcher (no session env var set)
+.team-status/board pulse --batch <id> --lane A --session <child-sid> "editing parser.py"
+```
+
+- **Session-locked:** only succeeds when the session ID matches `lane.session`; rejects mismatches, terminal lanes (`d`/`e`/`x`), and completed runs.
+- **Non-intrusive:** updates `activity` + `heartbeat_at` (displayed under the state badge with staleness warning at `≥5m`) and appends deduplicated, bounded `pulse` entries (last 25) to lane history; cleared automatically when the parent transitions state or reassigns the lane.
+
 ---
 
 ## Cross-Agent Isolation Guardrails

@@ -234,6 +234,53 @@ class AgentBoardTest(unittest.TestCase):
         )
         self.assertIn("refusing to mutate", r.stderr)
 
+    def test_pulse_session_locked_and_bounded(self):
+        self.run_board(
+            "init", "--batch", "20261203-1200", "--repo", "app",
+            "--lanes", "A=JIRA-1; B=JIRA-2", sid="ses_lead",
+        )
+        self.run_board("A=r", "--session", "A", "ses_child_a", sid="ses_lead")
+        self.run_board("B=r", "--session", "B", "ses_child_b", sid="ses_lead")
+
+        # Child A auto-discovers its batch + lane by session ID and posts progress
+        r = self.run_board("pulse", "reading brief", sid="ses_child_a")
+        self.assertIn("pulse 20261203-1200/A: reading brief", r.stdout)
+
+        # Child B cannot pulse lane A (hijack blocked!)
+        r = self.run_board("pulse", "--batch", "20261203-1200", "--lane", "A", "fake", sid="ses_child_b", expect=2)
+        self.assertIn("does not own lane", r.stderr)
+
+        # Child B cannot spoof --session to impersonate child A when its own env session is set
+        r = self.run_board(
+            "pulse", "--batch", "20261203-1200", "--lane", "A",
+            "--session", "ses_child_a", "spoof", sid="ses_child_b", expect=2,
+        )
+        self.assertIn("does not match caller session", r.stderr)
+
+        # External hook (no session env) can pulse with matching --session
+        self.run_board(
+            "pulse", "--batch", "20261203-1200", "--lane", "A",
+            "--session", "ses_child_a", "running pytest", sid=None, expect=0,
+        )
+        # Consecutive identical pulse deduplicates
+        self.run_board("pulse", "running pytest", sid="ses_child_a")
+
+        doc = json.loads((self.state / "20261203-1200" / "status.json").read_text())
+        lane_a = doc["lanes"][0]
+        self.assertEqual(lane_a["state"], "r")
+        self.assertEqual(lane_a["activity"], "running pytest")
+        self.assertGreater(lane_a["heartbeat_at"], 0)
+        pulses = [ev for ev in lane_a["history"] if ev.get("kind") == "pulse"]
+        self.assertEqual([p["text"] for p in pulses], ["reading brief", "running pytest"])
+
+        # Parent transitions A -> d: clears activity/heartbeat and blocks further pulses
+        self.run_board("A=d:abc1234", sid="ses_lead")
+        doc = json.loads((self.state / "20261203-1200" / "status.json").read_text())
+        self.assertNotIn("activity", doc["lanes"][0])
+        self.assertNotIn("heartbeat_at", doc["lanes"][0])
+        r = self.run_board("pulse", "--batch", "20261203-1200", "--lane", "A", "late", sid="ses_child_a", expect=2)
+        self.assertIn("terminal state", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

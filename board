@@ -16,6 +16,7 @@ agents in one workspace monitor (http://127.0.0.1:<port>/).
   board agent update [--batch B] [--state S] [--note T] [--evidence E] [--items "..."] [--repo R] [--branch BR] [--worktree P]
   board agent done [--batch B] [--evidence E] [--note T]
   board agent fail [--batch B] [--note T] [--evidence E]
+  board pulse [--batch B] [--lane L] [--session S] "<activity>"  # session-locked child heartbeat/progress
   board use <batch>                            # bind an unbound session to a batch
   board --batch <id> ...                       # explicit batch target (safe for subagents)
   board A=r:th-022-029 C=d:81243ff             # lane=state[:evidence[:branch]]
@@ -69,6 +70,8 @@ INDEX_FILE = ROOT / "batches.json"
 LOCK = ROOT / ".lock"
 PID_FILE = ROOT / "pid"
 STALE_MS = 12 * 3600 * 1000
+MAX_PULSE_HISTORY = 25
+TERMINAL_STATES = frozenset({"d", "e", "x"})
 DEFAULT_ITEM_RE = r"\b([A-Z]{2,}(?:-[A-Z0-9]+)*)-(\d+)((?:\s*,\s*\d+)*)\b"
 ITEM_PREFIX_RE = re.compile(os.environ.get("AGENT_BOARD_ITEM_REGEX") or DEFAULT_ITEM_RE)
 SESSION_ENV_VARS = (
@@ -663,6 +666,9 @@ def cmd_agent(a):
 
     lane["at"] = now
     state_changed = lane["state"] != prev["state"]
+    if state_changed:
+        lane.pop("activity", None)
+        lane.pop("heartbeat_at", None)
     diff = {k: lane.get(k, "") for k in TRACKED_FIELDS
             if k != "state" and lane.get(k, "") != prev.get(k, "")}
     if state_changed or diff:
@@ -676,6 +682,99 @@ def cmd_agent(a):
     save(p, d)
     suffix = " (done)" if d.get("done") else ""
     print(f"{batch} A={lane['state']}{suffix}")
+
+
+def cmd_pulse(a):
+    """Session-locked child heartbeat/progress update (never alters canonical state)."""
+    batch_opt = ""
+    lane_opt = ""
+    session_opt = ""
+    parts = []
+    i = 0
+    while i < len(a):
+        if a[i] == "--batch" and i + 1 < len(a):
+            batch_opt = a[i + 1]
+            i += 2
+        elif a[i] == "--lane" and i + 1 < len(a):
+            lane_opt = a[i + 1]
+            i += 2
+        elif a[i] == "--session" and i + 1 < len(a):
+            session_opt = a[i + 1]
+            i += 2
+        elif a[i].startswith("--"):
+            die(f"unknown pulse flag {a[i]!r}; use [--batch B] [--lane L] [--session S] \"<activity>\"")
+        else:
+            parts.append(a[i])
+            i += 1
+
+    text = " ".join(" ".join(parts).split())[:160]
+    if not text:
+        die("pulse needs a non-empty activity message")
+
+    env_sid = session_id()
+    if env_sid and session_opt and session_opt != env_sid:
+        die(f"pulse rejected: --session {session_opt!r} does not match caller session {env_sid!r}")
+    sid = env_sid or session_opt
+    if not sid:
+        die("pulse requires a session id (set AGENT_BOARD_SESSION_ID / harness env, or pass --session from an external hook)")
+
+    lock()
+    if batch_opt:
+        p, d = load(batch_opt)
+        if d.get("done"):
+            die(f"pulse rejected: batch {batch_opt!r} is already done")
+        if lane_opt:
+            lane = lane_or_die(d, lane_opt)
+        else:
+            matches = [l for l in d.get("lanes") or [] if l.get("session") == sid]
+            if not matches:
+                die(f"pulse rejected: session {sid!r} does not own any lane in {batch_opt!r}")
+            if len(matches) > 1:
+                die(f"pulse rejected: session {sid!r} matches multiple lanes in {batch_opt!r}; pass --lane")
+            lane = matches[0]
+        batch = batch_opt
+    else:
+        hits = []
+        for bid, doc in iter_batches():
+            if doc.get("done"):
+                continue
+            for l in doc.get("lanes") or []:
+                if l.get("session") == sid and (not lane_opt or l.get("id") == lane_opt):
+                    hits.append((bid, l["id"]))
+        if not hits:
+            die(f"pulse rejected: no active lane owned by session {sid!r}")
+        if len(hits) > 1:
+            desc = ", ".join(f"{b}/{l}" for b, l in hits)
+            die(f"pulse rejected: session {sid!r} matches multiple active lanes ({desc}); pass --batch and --lane")
+        batch, lid = hits[0]
+        p, d = load(batch)
+        lane = lane_or_die(d, lid)
+
+    owner = lane.get("session") or ""
+    if owner != sid:
+        die(f"pulse rejected: session {sid!r} does not own lane {lane['id']!r} in {batch!r} (owner: {owner or 'none'})")
+    if lane.get("state") in TERMINAL_STATES:
+        die(f"pulse rejected: lane {lane['id']!r} in {batch!r} is in terminal state {lane['state']!r}")
+
+    now = int(time.time() * 1000)
+    ts_str = time.strftime("%H:%M:%S")
+    lane["activity"] = text
+    lane["heartbeat_at"] = now
+
+    hist = lane.setdefault("history", [])
+    if hist and hist[-1].get("kind") == "pulse" and hist[-1].get("text") == text:
+        hist[-1]["at"] = now
+        hist[-1]["t"] = ts_str
+    else:
+        hist.append({"at": now, "t": ts_str, "kind": "pulse", "state": lane["state"], "text": text})
+        # Cap stored pulse entries per lane while preserving all non-pulse events
+        pulse_indices = [idx for idx, ev in enumerate(hist) if ev.get("kind") == "pulse"]
+        if len(pulse_indices) > MAX_PULSE_HISTORY:
+            drop = set(pulse_indices[:-MAX_PULSE_HISTORY])
+            lane["history"] = [ev for idx, ev in enumerate(hist) if idx not in drop]
+
+    save(p, d, update_index=False)
+    print(f"pulse {batch}/{lane['id']}: {text}")
 
 
 def cmd_use(a):
@@ -1159,6 +1258,8 @@ def main(argv):
         return cmd_register(argv[1:])
     if argv[0] == "agent":
         return cmd_agent(argv[1:])
+    if argv[0] == "pulse":
+        return cmd_pulse(argv[1:])
     if argv[0] == "use":
         return cmd_use(argv[1:])
     if argv[0] == "check":
@@ -1300,6 +1401,10 @@ def main(argv):
             prev_state = prev.get("state", "")
             new_state = lane["state"]
             state_changed = new_state != prev_state
+            session_changed = lane.get("session", "") != prev.get("session", "")
+            if state_changed or session_changed:
+                lane.pop("activity", None)
+                lane.pop("heartbeat_at", None)
             diff = {k: lane.get(k, "") for k in TRACKED_FIELDS
                     if k != "state" and lane.get(k, "") != prev.get(k, "")}
             if state_changed or diff:
