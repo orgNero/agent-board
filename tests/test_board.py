@@ -490,6 +490,94 @@ class AgentBoardTest(unittest.TestCase):
             "--lanes", "A=BUG-31", "--allow-overlap", expect=0,
         )
 
+    def _inactive_current_fixture(self):
+        self.run_board(
+            "init", "--batch", "20261203-1400", "--repo", "app",
+            "--lanes", "A=BUG-201", sid="ses_y", expect=0,
+        )
+        self.run_board(
+            "init", "--batch", "20261203-0900", "--repo", "app",
+            "--lanes", "A=BUG-200", sid="ses_x", expect=0,
+        )
+        self.run_board("--batch", "20261203-0900", "--done", sid="ses_x", expect=0)
+        (self.state / "current").write_text("20261203-0900\n")
+
+    def test_inactive_current_redirects_writes_to_unique_live_batch(self):
+        self._inactive_current_fixture()
+        # A fresh session binds to the live batch without rewriting `current`
+        self.run_board("use", "20261203-1400", sid="ses_fresh", expect=0)
+        self.assertEqual((self.state / "current").read_text().strip(), "20261203-0900")
+
+        r = self.run_board("A=r")
+        self.assertIn("inactive batch", r.stderr)
+        self.assertIn("20261203-1400", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(y["lanes"][0]["state"], "r")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+        # Read path still honours `current`
+        r = self.run_board("show")
+        self.assertIn("20261203-0900", r.stdout)
+
+        # Same current, but now the batch it names is merely stale (not done)
+        p = self.state / "20261203-0900" / "status.json"
+        doc = json.loads(p.read_text())
+        doc["done"] = False
+        doc["ts"] = int(time.time() * 1000) - 24 * 3600 * 1000
+        p.write_text(json.dumps(doc))
+        r = self.run_board("A=b")
+        self.assertIn("inactive batch", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads(p.read_text())
+        self.assertEqual(y["lanes"][0]["state"], "b")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+    def test_explicit_batch_overrides_inactive_current(self):
+        self._inactive_current_fixture()
+        r = self.run_board("--batch", "20261203-0900", "A=v")
+        self.assertNotIn("inactive batch", r.stderr)
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        self.assertEqual(x["lanes"][0]["state"], "v")
+        self.assertEqual(y["lanes"][0]["state"], "q")
+
+    def test_session_binding_overrides_inactive_current(self):
+        self._inactive_current_fixture()
+        r = self.run_board("A=r", sid="ses_y")
+        self.assertNotIn("inactive batch", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(y["lanes"][0]["state"], "r")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+        # A bound session may still update its own finished batch
+        self.run_board("A=v", sid="ses_x", expect=0)
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(x["lanes"][0]["state"], "v")
+
+    def test_inactive_current_with_no_live_batch_fails_closed(self):
+        self.run_board(
+            "init", "--batch", "20261203-0900", "--repo", "app",
+            "--lanes", "A=BUG-200", sid="ses_x", expect=0,
+        )
+        self.run_board("--batch", "20261203-0900", "--done", sid="ses_x", expect=0)
+        (self.state / "current").write_text("20261203-0900\n")
+        p = self.state / "20261203-0900" / "status.json"
+
+        r = self.run_board("A=r", expect=2)
+        self.assertIn("inactive batch", r.stderr)
+        self.assertIn("20261203-0900", r.stderr)
+        self.assertIn("--batch", r.stderr)
+        self.assertEqual(json.loads(p.read_text())["lanes"][0]["state"], "q")
+
+        self.run_board("--batch", "20261203-0900", "A=r", expect=0)
+        self.assertEqual(json.loads(p.read_text())["lanes"][0]["state"], "r")
+
+        (self.state / "current").write_text("ghost\n")
+        r = self.run_board("A=b", expect=2)
+        self.assertIn("unknown batch 'ghost'", r.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

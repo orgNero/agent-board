@@ -395,6 +395,22 @@ def current_batch(for_write=False):
         live = [bid for bid, doc in iter_batches() if is_live_batch(doc)]
         if len(live) > 1:
             die(f"multiple active batches ({', '.join(live)}); pass --batch <id> instead of relying on current")
+        try:
+            cur = CUR.read_text().strip()
+        except OSError:
+            cur = ""
+        if cur:
+            cur_doc = _batch_doc(cur)
+            if cur_doc and is_live_batch(cur_doc):
+                return cur
+            if cur_doc is None:
+                die(f"current points at unknown batch {cur!r}; pass --batch <batch>")
+            if len(live) == 1:
+                print(f"board: warning: current points at inactive batch {cur!r}; "
+                      f"writing to the only live batch {live[0]!r} (pass --batch to override)",
+                      file=sys.stderr)
+                return live[0]
+            die(f"current points at inactive batch {cur!r}; pass --batch {cur} to write to it explicitly")
     if CUR.exists():
         b = CUR.read_text().strip()
         if b:
@@ -404,6 +420,14 @@ def current_batch(for_write=False):
 
 def status_path(batch):
     return ROOT / batch / "status.json"
+
+
+def _batch_doc(batch):
+    try:
+        doc = json.loads(status_path(batch).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
 
 
 def load(batch):
