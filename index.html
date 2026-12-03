@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>team board</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+body{margin:0;padding:18px 22px;font:13px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;background:#12141a;color:#d7dae0}
+.hdr{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap;margin:0 0 3px}
+h1{font-size:14px;font-weight:600;margin:0;color:#fff}
+.nav-link{font-size:12px;color:#8fb7ff}
+.sub{color:#8b93a1;font-size:12px;margin-bottom:14px}
+.wrap{overflow-x:auto}
+table{border-collapse:collapse;width:100%;min-width:820px}
+th{text-align:left;font-weight:600;color:#8b93a1;font-size:11px;text-transform:uppercase;letter-spacing:.05em;padding:6px 10px;border-bottom:1px solid #2a2f3a;white-space:nowrap}
+td{padding:6px 10px;border-bottom:1px solid #1d212a;vertical-align:top}
+tr.lane-row,tr.team-row{cursor:pointer}
+tr.lane-row:focus,tr.team-row:focus{outline:none}
+tr.lane-row:focus-visible,tr.team-row:focus-visible{outline:1px solid #3a4356;outline-offset:-1px}
+tr.lane-row:hover td,tr.team-row:hover td{background:#171b23}
+tr.lane-row.open td,tr.team-row.open td{background:#161a22;border-bottom-color:#151820}
+.id{font-weight:700;color:#fff;white-space:nowrap}
+.chev{display:inline-block;width:12px;color:#5d6472;font-size:11px;margin-right:3px}
+tr.lane-row:hover .chev,tr.lane-row.open .chev,tr.team-row:hover .chev,tr.team-row.open .chev{color:#aeb6c4}
+tr.hist-row td{padding:0;background:#0e1015;border-bottom:1px solid #242935}
+.hist-box{padding:8px 14px 10px 26px;border-left:2px solid #2a3040}
+.hist-hdr{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:#6c7484;margin-bottom:6px}
+.hist-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:5px}
+.hist-item{display:flex;flex-wrap:wrap;align-items:baseline;gap:5px 8px;font-size:12px;color:#c3cad6;margin:0}
+.hist-t{color:#6c7484;white-space:nowrap;min-width:60px}
+.hist-dur{color:#5d6472;font-size:11px;white-space:nowrap;min-width:48px}
+.hist-changes{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:4px 10px}
+.hist-kv{color:#9aa3b2;font-size:11.5px}
+.hist-k{color:#6c7484;margin-right:4px}
+.s-dec{background:#1e2a38;color:#8fb7ff}
+.items{color:#aeb6c4}
+.repo-tag{display:inline-block;font-size:10px;color:#8fb7ff;background:#1c2536;border-radius:4px;padding:0 5px;margin:0 5px 3px 0;vertical-align:1px;white-space:nowrap}
+.repo-tag.shared{color:#f5c451;background:#3a2f16;border:1px solid #594720}
+.b{display:inline-block;padding:1px 7px;border-radius:9px;font-size:11px;font-weight:600;white-space:nowrap}
+.s-q{background:#242935;color:#98a1b1}
+.s-b{background:#2a2a3f;color:#9fa7ff}
+.s-w{background:#33223b;color:#d49bff}
+.s-r{background:#3a2f16;color:#f5c451}
+.s-v{background:#3a2318;color:#f0985a}
+.s-d{background:#173322;color:#5ed68a}
+.s-x{background:#3a1a1e;color:#ff7b86}
+.s-e{background:#16303a;color:#67cfe3}
+.s-active{background:#173322;color:#5ed68a}
+.s-stale{background:#3a2f16;color:#f5c451}
+.s-done{background:#242935;color:#98a1b1}
+.kind{display:inline-block;padding:0 5px;border-radius:4px;font-size:10px;font-weight:600;text-transform:uppercase;letter-spacing:.04em;margin-right:6px;vertical-align:1px}
+.k-team{background:#1c2536;color:#8fb7ff}
+.k-ship{background:#153029;color:#5ed6a8}
+.k-agent{background:#2d2038;color:#d49bff}
+.filters{display:inline-flex;gap:4px;margin-left:auto}
+.flt{font:inherit;font-size:11px;color:#8b93a1;background:#171b23;border:1px solid #242935;border-radius:6px;padding:3px 9px;cursor:pointer}
+.flt:hover{color:#d7dae0;border-color:#3a4356}
+.flt.on{color:#fff;background:#222a3a;border-color:#496187}
+.agent-note{color:#aeb6c4;font-size:12px;max-width:34ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.branch{color:#8b93a1}
+.ev{color:#c3cad6}
+.note{color:#c3cad6}
+.brief{font-size:12px;max-width:24ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.wt{color:#8b93a1;max-width:18ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+a{color:#8fb7ff;text-decoration:none}
+a:hover{text-decoration:underline}
+.age{color:#5d6472;font-size:11px;margin-left:6px}
+.age.warn{color:#ff7b86}
+.copy{font:inherit;font-size:11px;color:#9aa3b2;background:#1d222c;border:1px solid #2a3040;border-radius:6px;padding:1px 6px;cursor:pointer}
+.copy:hover{color:#cfd6e2;border-color:#3a4356}
+.sec{margin-top:24px}
+.sec h2{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#8b93a1;margin:0 0 8px}
+.sec-toggle{cursor:pointer;user-select:none;display:inline-flex;align-items:center;gap:4px}
+.sec-toggle:hover{color:#d7dae0}
+ul{margin:0;padding-left:18px}
+li{margin:4px 0;color:#c3cad6}
+li b{color:#fff}
+.t{color:#5d6472;margin-right:8px}
+.dim{color:#5d6472}
+.stale{color:#ff7b86}
+.kpi{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px;align-items:center}
+.kpi-card{display:inline-flex;align-items:center;gap:6px;background:#171b23;border:1px solid #242935;border-radius:8px;padding:4px 10px;font-size:12px}
+.kpi-num{font-weight:700;color:#fff}
+.alert{padding:8px 12px;border-radius:8px;font-size:12px;margin:0 0 10px;border:1px solid}
+.alert.err{background:#2d161a;border-color:#5b2730;color:#ff9ba3}
+.alert.warn{background:#2c2514;border-color:#594720;color:#f5c451}
+.chips{display:flex;flex-wrap:wrap;gap:4px}
+.chip{display:inline-block;padding:0 5px;border-radius:5px;font-size:11px;font-weight:600;white-space:nowrap}
+.open-link{font-size:11px;color:#8fb7ff;margin-left:8px;font-weight:400}
+.items-cell{max-width:26ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#aeb6c4}
+tr.team-drawer td{padding:0;background:#0d0f14;border-bottom:1px solid #2a2f3a}
+.drawer-box{padding:10px 14px 14px 18px;border-left:2px solid #3a4356}
+.drawer-bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:8px;font-size:11.5px;color:#8b93a1}
+.drawer-box table{min-width:740px}
+.drawer-meta{margin-top:10px;display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px}
+.drawer-meta h3{font-size:10px;text-transform:uppercase;letter-spacing:.06em;color:#6c7484;margin:0 0 4px}
+.drawer-meta ul{font-size:12px}
+.warn-pill{display:inline-block;margin-left:6px;font-size:10.5px;color:#ff7b86;font-weight:600}
+</style>
+</head>
+<body>
+<div class="hdr">
+  <h1 id="title">team board</h1>
+  <a id="nav-all" class="nav-link" href="/" style="display:none">← all teams</a>
+</div>
+<div class="sub"><span id="meta">loading…</span><span id="age"></span></div>
+<div id="root"></div>
+<script>
+const LBL={q:'queued',b:'briefing',w:'brief-ready',r:'implementing',v:'revising',d:'done',x:'failed',e:'merged'};
+const STATE_ORDER=['b','w','r','v','q','x','d','e'];
+const STALE_MS=12*3600*1000;
+const params=new URLSearchParams(location.search);
+const batchParam=params.get('batch');
+const esc=s=>String(s==null?'':s).replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const kindBadge=k=>{const kk=k||'team';return `<span class="kind k-${esc(kk)}">${esc(kk)}</span>`;};
+const enc=p=>p.split('/').map(encodeURIComponent).join('/');
+const ago=ts=>{
+  if(!ts) return '';
+  const m=Math.round((Date.now()-ts)/60000);
+  if(m<1) return 'now';
+  if(m<60) return m+'m ago';
+  const h=Math.floor(m/60), rm=m%60;
+  if(h<24) return h+'h'+(rm?' '+rm+'m':'')+' ago';
+  return Math.floor(h/24)+'d ago';
+};
+
+function stateCell(l,s){
+  const at=l.at||s.ts||0;
+  const quiet=l.state==='d'||l.state==='e'||l.state==='x';
+  return `<span class="b s-${esc(l.state)}">${esc(LBL[l.state]||l.state)}</span>`+
+    `<span class="age" data-at="${at}" data-quiet="${quiet?1:0}"></span>`;
+}
+function tickAges(){
+  document.querySelectorAll('.age[data-at]').forEach(el=>{
+    const m=Math.round((Date.now()-(+el.dataset.at))/60000);
+    el.textContent=m<1?'':m+'m';
+    el.classList.toggle('warn',m>=15&&el.dataset.quiet!=='1');
+  });
+  document.querySelectorAll('[data-ago]').forEach(el=>{
+    const ts=+el.dataset.ago;
+    if(!ts) return;
+    el.textContent=ago(ts);
+    if(el.dataset.live==='1') el.classList.toggle('stale',(Date.now()-ts)>300000);
+  });
+}
+function briefRel(p){
+  const s=String(p).replace(/\\/g,'/').replace(/^\.\//,'');
+  const m=s.match(/(?:^|\/)prompts\/(.+)$/);
+  const raw=m?m[1]:(s.startsWith('/')?s.split('/').pop():s);
+  const parts=raw.split('/').filter(Boolean);
+  if(!parts.length||parts.some(x=>x==='.'||x==='..')) return '';
+  return parts.join('/');
+}
+function briefCell(l){
+  if(!l.brief) return '—';
+  if(l.brief==='direct') return '<span class="dim">direct</span>';
+  const rel=briefRel(l.brief);
+  const name=(rel||l.brief).split('/').pop();
+  if(!rel) return `<span class="brief" title="${esc(l.brief)}">${esc(name.replace(/\.md$/,''))}</span>`;
+  return `<a class="brief" href="/brief.html?f=${encodeURIComponent(rel)}" target="_blank" rel="noopener" title="${esc(l.brief)}">${esc(name.replace(/\.md$/,''))}</a>`;
+}
+function itemsCell(l,s,multi){
+  const showRepo=l.repo&&(multi||l.repo!==s.repo);
+  return (showRepo?`<span class="repo-tag">${esc(l.repo)}</span>`:'')+esc(l.items);
+}
+function wtCell(l){
+  if(!l.worktree) return '—';
+  const w=String(l.worktree).replace(/\\/g,'/').replace(/^\.\//,'');
+  const m=w.match(/(?:^|\/)\.worktrees\/(.+)$/);
+  const rel=m?m[1].replace(/\/$/,''):null;
+  const label=w.replace(/\/$/,'').split('/').pop();
+  if(!rel) return `<span class="wt" title="${esc(l.worktree)}">${esc(label)}</span>`;
+  return `<a class="wt" href="/worktrees/${enc(rel)}/" target="_blank" rel="noopener" title="${esc(l.worktree)}">${esc(label)}</a>`;
+}
+function sessionBtn(sid){
+  if(!sid) return '—';
+  return `<button class="copy" data-copy="${esc(sid)}" title="copy ${esc(sid)}">${esc(sid.slice(0,12))}…</button>`;
+}
+function sessionCell(l){
+  return sessionBtn(l.session);
+}
+function fmtDur(ms){
+  if(!ms||ms<1000) return '';
+  const s=Math.round(ms/1000);
+  if(s<60) return '+'+s+'s';
+  const m=Math.floor(s/60), rs=s%60;
+  if(m<60) return '+'+m+'m'+(rs?' '+rs+'s':'');
+  const h=Math.floor(m/60), rm=m%60;
+  return '+'+h+'h'+(rm?' '+rm+'m':'');
+}
+function badge(st){
+  return `<span class="b s-${esc(st)}">${esc(LBL[st]||st)}</span>`;
+}
+function fmtChange(k,v){
+  if(v==='') return `<span class="hist-kv"><span class="hist-k">${esc(k)}</span><span class="dim">(cleared)</span></span>`;
+  let val;
+  if(k==='brief') val=briefCell({brief:v});
+  else if(k==='worktree') val=wtCell({worktree:v});
+  else if(k==='session') val=sessionBtn(v);
+  else val=esc(v);
+  return `<span class="hist-kv"><span class="hist-k">${esc(k)}</span>${val}</span>`;
+}
+function historyRow(l,s){
+  const hist=Array.isArray(l.history)?l.history:[];
+  let body;
+  if(hist.length){
+    let prevAt=0;
+    const items=hist.map((ev,idx)=>{
+      const dur=idx>0&&ev.at&&prevAt?fmtDur(ev.at-prevAt):'';
+      if(ev.at) prevAt=ev.at;
+      const t=ev.t||(ev.at?new Date(ev.at).toTimeString().slice(0,8):'—');
+      let main='';
+      if(ev.kind==='init'){
+        main=`${badge(ev.state||'q')} <span class="dim">lane created</span>`;
+      }else if(ev.kind==='decision'){
+        main=`<span class="b s-dec">decision</span> <span>${esc(ev.text||'')}</span>`;
+      }else if(ev.from){
+        main=`${badge(ev.from)} <span class="dim">→</span> ${badge(ev.state)}`;
+      }else{
+        main=`${badge(ev.state)} <span class="dim">updated</span>`;
+      }
+      const ch=ev.changes&&typeof ev.changes==='object'
+        ? Object.entries(ev.changes).map(([k,v])=>fmtChange(k,v)).join('')
+        : '';
+      return `<li class="hist-item"><span class="hist-t">${esc(t)}</span>`+
+        `<span class="hist-dur">${esc(dur)}</span>${main}`+
+        (ch?`<span class="hist-changes">${ch}</span>`:'')+`</li>`;
+    }).join('');
+    body=`<div class="hist-hdr">Event history (${hist.length})</div><ul class="hist-list">${items}</ul>`;
+  }else{
+    const decs=(s.decisions||[]).filter(x=>x.lane===l.id);
+    const items=decs.map(x=>`<li class="hist-item"><span class="hist-t">${esc(x.t||'—')}</span>`+
+      `<span class="hist-dur"></span><span class="b s-dec">decision</span> <span>${esc(x.text||'')}</span></li>`).join('');
+    body=`<div class="hist-hdr">Event history</div>`+
+      (items?`<ul class="hist-list">${items}</ul>`:'')+
+      `<div class="dim" style="font-size:12px${items?';margin-top:6px':''}">No event history recorded for this lane (legacy batch).</div>`;
+  }
+  return `<tr class="hist-row" data-hist="${esc(l.id)}"><td colspan="9"><div class="hist-box">${body}</div></td></tr>`;
+}
+function laneTableRows(s,multiRepo,batchKey){
+  const lanes=s.lanes||[];
+  return lanes.map(l=>{
+    const key=batchKey?batchKey+':'+l.id:l.id;
+    const isOpen=openLanes.has(key);
+    return `<tr class="lane-row${isOpen?' open':''}" data-lane-key="${esc(key)}" tabindex="0" aria-expanded="${isOpen?'true':'false'}">
+<td class="id"><span class="chev">${isOpen?'▾':'▸'}</span>${esc(l.id)}</td>
+<td class="items">${itemsCell(l,s,multiRepo)}</td>
+<td>${stateCell(l,s)}</td>
+<td>${briefCell(l)}</td>
+<td class="branch">${esc(l.branch||'—')}</td>
+<td>${wtCell(l)}</td>
+<td class="ev">${esc(l.evidence||'—')}</td>
+<td class="note">${esc(l.note||'')}</td>
+<td>${sessionCell(l)}</td>
+</tr>`+(isOpen?historyRow(l,s):'');
+  }).join('')||'<tr><td colspan="9" class="dim">no lanes</td></tr>';
+}
+
+const openLanes=new Set();
+const openTeams=new Set();
+let completedOpen=true;
+let kindFilter='all';
+
+function initSingleBatch(batch){
+  document.getElementById('nav-all').style.display='';
+  document.getElementById('root').innerHTML=`
+<div class="wrap">
+<table>
+<thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th>Session</th></tr></thead>
+<tbody id="rows"><tr><td colspan="9" class="dim">waiting for status.json…</td></tr></tbody>
+</table>
+</div>
+<div class="sec">
+<h2>Decisions</h2>
+<ul id="decisions"><li class="dim">none recorded</li></ul>
+</div>
+<div class="sec">
+<h2>Standing notes</h2>
+<ul id="notes"><li class="dim">none recorded</li></ul>
+</div>`;
+
+  let lastRaw='', lastTs=0, lastState=null, lastMulti=false;
+  function renderSingle(){
+    if(!lastState) return;
+    document.getElementById('rows').innerHTML=laneTableRows(lastState,lastMulti,'');
+    tickAges();
+  }
+  window._rerender=renderSingle;
+
+  async function tick(){
+    let raw, s;
+    try{
+      const r=await fetch(batch+'/status.json?t='+Date.now(),{cache:'no-store'});
+      if(!r.ok) throw 0;
+      raw=await r.text();
+      s=JSON.parse(raw);
+    }catch(e){
+      if(lastRaw!=='__err__'){
+        lastRaw='__err__';
+        lastState=null;
+        document.getElementById('meta').innerHTML='<span class="stale">no status.json for '+esc(batch)+'</span>';
+        document.getElementById('age').textContent='';
+        document.getElementById('rows').innerHTML='<tr><td colspan="9" class="dim">waiting…</td></tr>';
+      }
+      return;
+    }
+    lastTs=s.ts||0;
+    const stale=(Date.now()-lastTs>300000)&&!s.done;
+    document.getElementById('age').innerHTML=stale
+      ? '<span class="stale">'+esc(s.updated||'—')+' ('+ago(lastTs)+')</span>'
+      : '<span class="dim">'+esc(s.updated||'—')+' ('+ago(lastTs)+')</span>';
+    tickAges();
+    if(raw===lastRaw) return;
+    lastRaw=raw;
+    lastState=s;
+    const lanes=s.lanes||[];
+    const repos=(s.repos&&Object.keys(s.repos).length)?s.repos:(s.repo?{[s.repo]:s.base||''}:{});
+    const repoKeys=Object.keys(repos);
+    lastMulti=repoKeys.length>1;
+    const kind=s.kind||'team';
+    const titleSuffix=s.title?' — '+s.title:'';
+    document.title=(s.batch||'')+(s.done?' ✓':'')+' '+lanes.map(l=>l.id+':'+l.state).join(' ');
+    document.getElementById('title').innerHTML=kindBadge(kind)+esc((s.batch||batch)+titleSuffix+(s.done?' · complete':''));
+    document.getElementById('meta').innerHTML=lastMulti
+      ? repoKeys.map(r=>esc(r)+(repos[r]?' ('+esc(repos[r])+')':'')).join(' · ')+' · updated '
+      : esc(s.repo||'—')+' · base '+esc(s.base||'—')+' · updated ';
+    renderSingle();
+    const d=s.decisions||[];
+    document.getElementById('decisions').innerHTML=d.length
+      ? d.map(x=>`<li><span class="t">${esc(x.t)}</span>${x.lane?'<b>'+esc(x.lane)+'</b> · ':''}${esc(x.text)}</li>`).join('')
+      : '<li class="dim">none recorded</li>';
+    const n=s.notes||[];
+    document.getElementById('notes').innerHTML=n.length
+      ? n.map(x=>`<li>${esc(x.text)}</li>`).join('')
+      : '<li class="dim">none recorded</li>';
+  }
+  tick();
+  setInterval(tick,1000);
+}
+
+function initMonitor(){
+  document.getElementById('title').textContent='Workspace monitor';
+  document.getElementById('root').innerHTML=`
+<div id="kpi" class="kpi"></div>
+<div id="alerts"></div>
+<div id="sections"></div>`;
+
+  const detailCache=new Map(); // batch -> {raw, doc}
+  let lastIndex=null, lastRenderSig='';
+
+  function isLive(b){
+    if(b.done) return false;
+    const doc=detailCache.get(b.batch)?.doc;
+    const ts=(doc&&doc.ts)||b.ts||0;
+    return (Date.now()-ts)<STALE_MS;
+  }
+  function effectiveBatch(b){
+    const doc=detailCache.get(b.batch)?.doc;
+    if(!doc) return {...b, kind:b.kind||'team'};
+    const lanes=doc.lanes||[];
+    const states={};
+    lanes.forEach(l=>{states[l.state]=(states[l.state]||0)+1;});
+    const repos=(doc.repos&&Object.keys(doc.repos).length)?doc.repos:(doc.repo?{[doc.repo]:doc.base||''}:{});
+    return {
+      ...b,
+      kind:doc.kind||b.kind||'team',
+      title:doc.title||b.title||'',
+      done:Boolean(doc.done),
+      ts:doc.ts||b.ts||0,
+      updated:doc.updated||b.updated||'',
+      repos,
+      lane_count:lanes.length,
+      states,
+      note:lanes.length===1?(lanes[0].note||''):(b.note||''),
+      evidence:lanes.length===1?(lanes[0].evidence||''):(b.evidence||''),
+      _doc:doc,
+    };
+  }
+  function laneSummaryCell(b){
+    if(b.kind==='agent'){
+      const lane=b._doc&&b._doc.lanes&&b._doc.lanes[0];
+      const st=lane?lane.state:(Object.keys(b.states||{})[0]||'r');
+      const note=lane?(lane.note||lane.evidence||''):(b.note||b.evidence||'');
+      return `<div class="chips" style="align-items:center">${badge(st)}`+
+        (note?`<span class="agent-note" title="${esc(note)}">${esc(note)}</span>`:'')+'</div>';
+    }
+    if(b._doc&&Array.isArray(b._doc.lanes)){
+      return '<div class="chips">'+b._doc.lanes.map(l=>
+        `<span class="chip s-${esc(l.state)}" title="${esc(l.id+': '+l.items+' ('+(LBL[l.state]||l.state)+')')}">${esc(l.id)}:${esc(l.state)}</span>`
+      ).join('')+'</div>';
+    }
+    const st=b.states||{};
+    const parts=STATE_ORDER.filter(k=>st[k]).map(k=>
+      `<span class="chip s-${k}" title="${esc(LBL[k]||k)}">${st[k]} ${esc(LBL[k]||k)}</span>`
+    );
+    return parts.length?'<div class="chips">'+parts.join('')+'</div>':'<span class="dim">—</span>';
+  }
+  function statusBadges(b,live){
+    let html=b.done
+      ? '<span class="b s-done">done</span>'
+      : live
+        ? '<span class="b s-active">active</span>'
+        : '<span class="b s-stale" title="open >12h; close with: board --batch '+esc(b.batch)+' --done">stale</span>';
+    const failCnt=(b.states&&b.states.x)||0;
+    if(failCnt) html+=`<span class="warn-pill">${failCnt} failed</span>`;
+    if(live&&b._doc&&Array.isArray(b._doc.lanes)){
+      const now=Date.now();
+      const stuck=b._doc.lanes.filter(l=>{
+        const quiet=l.state==='d'||l.state==='e'||l.state==='x';
+        return !quiet&&l.at&&(now-l.at)>=15*60000;
+      }).length;
+      if(stuck) html+=`<span class="warn-pill">${stuck} stuck ≥15m</span>`;
+    }
+    return html;
+  }
+  function teamDrawer(b){
+    const doc=b._doc||detailCache.get(b.batch)?.doc;
+    if(!doc){
+      return `<tr class="team-drawer"><td colspan="7"><div class="drawer-box"><span class="dim">loading ${esc(b.batch)}…</span></div></td></tr>`;
+    }
+    const repos=(doc.repos&&Object.keys(doc.repos).length)?doc.repos:(doc.repo?{[doc.repo]:doc.base||''}:{});
+    const repoKeys=Object.keys(repos);
+    const multi=repoKeys.length>1;
+    const baseDesc=repoKeys.map(r=>esc(r)+(repos[r]?' @ '+esc(repos[r]):'')).join(' · ')||'—';
+    const decs=doc.decisions||[];
+    const notes=doc.notes||[];
+    const metaHtml=(decs.length||notes.length)?`<div class="drawer-meta">
+      ${decs.length?`<div><h3>Decisions (${decs.length})</h3><ul>${decs.map(x=>`<li><span class="t">${esc(x.t)}</span>${x.lane?'<b>'+esc(x.lane)+'</b> · ':''}${esc(x.text)}</li>`).join('')}</ul></div>`:''}
+      ${notes.length?`<div><h3>Standing notes (${notes.length})</h3><ul>${notes.map(x=>`<li>${esc(x.text)}</li>`).join('')}</ul></div>`:''}
+    </div>`:'';
+    return `<tr class="team-drawer"><td colspan="7"><div class="drawer-box">
+      <div class="drawer-bar">
+        <span>${baseDesc}</span>
+        <a href="/?batch=${encodeURIComponent(b.batch)}">open full board ↗</a>
+      </div>
+      <div class="wrap"><table>
+        <thead><tr><th>#</th><th>Items</th><th>State</th><th>Brief</th><th>Branch</th><th>Worktree</th><th>Evidence</th><th>Note</th><th>Session</th></tr></thead>
+        <tbody>${laneTableRows(doc,multi,b.batch)}</tbody>
+      </table></div>
+      ${metaHtml}
+    </div></td></tr>`;
+  }
+  function teamTable(list,liveGroup,sharedRepos){
+    if(!list.length) return '<div class="dim" style="font-size:12px">None.</div>';
+    const rows=list.map(b=>{
+      const isOpen=openTeams.has(b.batch);
+      const live=liveGroup;
+      const repoKeys=Object.keys(b.repos||{});
+      const reposHtml=repoKeys.length
+        ? repoKeys.map(r=>`<span class="repo-tag${live&&sharedRepos.has(r)?' shared':''}" title="${esc((b.repos||{})[r]||r)}">${esc(r)}</span>`).join('')
+        : '<span class="dim">—</span>';
+      const itemsList=b.items||[];
+      const itemsText=itemsList.length?itemsList.join(', '):(b.title||'—');
+      const leads=(b.lead_sessions||[]).map(sessionBtn).join(' ')||'—';
+      const updStale=live&&(Date.now()-(b.ts||0))>300000;
+      return `<tr class="team-row${isOpen?' open':''}" data-team="${esc(b.batch)}" tabindex="0" aria-expanded="${isOpen?'true':'false'}">
+<td class="id"><span class="chev">${isOpen?'▾':'▸'}</span>${kindBadge(b.kind)}${esc(b.batch)}<a class="open-link" href="/?batch=${encodeURIComponent(b.batch)}" title="open dedicated run view">↗</a></td>
+<td>${statusBadges(b,live)}</td>
+<td>${reposHtml}</td>
+<td>${laneSummaryCell(b)}</td>
+<td class="items-cell" title="${esc(itemsText)}">${esc(itemsText)}</td>
+<td style="white-space:nowrap"><span class="dim">${esc(b.updated||'—')}</span> <span class="${updStale?'stale':'dim'}" data-ago="${b.ts||0}" data-live="${live?1:0}">${esc(ago(b.ts))}</span></td>
+<td style="white-space:nowrap">${leads}</td>
+</tr>`+(isOpen?teamDrawer(b):'');
+    }).join('');
+    return `<div class="wrap"><table>
+<thead><tr><th>Run</th><th>Status</th><th>Repos</th><th>Lanes / Activity</th><th>Items / Task</th><th>Updated</th><th>Session</th></tr></thead>
+<tbody>${rows}</tbody>
+</table></div>`;
+  }
+
+  function renderMonitor(force){
+    if(!lastIndex) return;
+    const batches=(lastIndex.batches||[]).map(effectiveBatch);
+    const active=[], stale=[], done=[];
+    batches.forEach(b=>{
+      if(b.done) done.push(b);
+      else if(isLive(b)) active.push(b);
+      else stale.push(b);
+    });
+
+    const sig=JSON.stringify([
+      lastIndex.ts,
+      batches.map(b=>[b.batch,b.kind,b.ts,b.done,b.lane_count,b.states,b.note]),
+      [...openTeams].sort(),
+      [...openLanes].sort(),
+      completedOpen,
+      kindFilter,
+    ]);
+    if(!force&&sig===lastRenderSig){
+      tickAges();
+      return;
+    }
+    lastRenderSig=sig;
+
+    // Cross-run overlap checks always span ALL active runs (team, ship, agent)
+    const repoOwners=new Map(), itemOwners=new Map();
+    const totals={b:0,w:0,r:0,v:0,q:0,d:0,x:0,e:0};
+    const kindCounts={team:0,ship:0,agent:0};
+    active.forEach(b=>{
+      const k=b.kind||'team';
+      if(k in kindCounts) kindCounts[k]++;
+      Object.keys(b.repos||{}).forEach(r=>{
+        if(!repoOwners.has(r)) repoOwners.set(r,[]);
+        repoOwners.get(r).push(b);
+      });
+      (b.items||[]).forEach(it=>{
+        if(!itemOwners.has(it)) itemOwners.set(it,[]);
+        itemOwners.get(it).push(b);
+      });
+      Object.entries(b.states||{}).forEach(([k,v])=>{if(k in totals) totals[k]+=v;});
+    });
+    const sharedRepos=new Set([...repoOwners.entries()].filter(([,bs])=>bs.length>1).map(([r])=>r));
+    const dupItems=[...itemOwners.entries()].filter(([,bs])=>bs.length>1);
+
+    // Tab title + subtitle
+    const titleParts=['b','w','r','x','d'].filter(k=>totals[k]).map(k=>k+':'+totals[k]).join(' ');
+    document.title=active.length
+      ? `Monitor · ${active.length} active${titleParts?' ('+titleParts+')':''}`
+      : `Monitor · idle (${batches.length} runs)`;
+    const activeBreakdown=['team','ship','agent'].filter(k=>kindCounts[k]).map(k=>`${kindCounts[k]} ${k}`).join(', ');
+    document.getElementById('meta').textContent=
+      `${active.length} active${activeBreakdown?' ('+activeBreakdown+')':''} · ${stale.length} stale · ${done.length} completed · updated `;
+    document.getElementById('age').innerHTML=`<span class="dim">${esc(lastIndex.updated||'—')} (<span data-ago="${lastIndex.ts||0}">${esc(ago(lastIndex.ts))}</span>)</span>`;
+
+    // KPI bar + kind filter pills
+    const kpis=[`<div class="kpi-card"><span class="kpi-num">${active.length}</span><span class="dim">active run${active.length===1?'':'s'}</span></div>`];
+    ['b','w','r','v','d','x','e','q'].forEach(k=>{
+      if(totals[k]>0||(active.length>0&&(k==='b'||k==='r'))){
+        kpis.push(`<div class="kpi-card">${badge(k)}<span class="kpi-num">${totals[k]}</span></div>`);
+      }
+    });
+    const allCounts={all:batches.length,team:0,ship:0,agent:0};
+    batches.forEach(b=>{const k=b.kind||'team'; if(k in allCounts) allCounts[k]++;});
+    const flts=[['all','All'],['team','Teams'],['ship','Ship'],['agent','Agents']].map(([k,lbl])=>
+      `<button class="flt${kindFilter===k?' on':''}" data-kind-filter="${k}">${lbl} (${allCounts[k]})</button>`
+    ).join('');
+    kpis.push(`<div class="filters">${flts}</div>`);
+    document.getElementById('kpi').innerHTML=kpis.join('');
+
+    // Alerts
+    const alertHtml=[];
+    if(dupItems.length){
+      alertHtml.push('<div class="alert err"><b>ITEM CONFLICT:</b> '+
+        dupItems.map(([it,bs])=>`${esc(it)} claimed by ${bs.map(b=>`[${esc(b.kind)}] ${esc(b.batch)}`).join(', ')}`).join(' · ')+'</div>');
+    }
+    if(sharedRepos.size){
+      alertHtml.push('<div class="alert warn"><b>SHARED REPO:</b> '+
+        [...sharedRepos].map(r=>`${esc(r)} active in ${repoOwners.get(r).map(b=>`[${esc(b.kind)}] ${esc(b.batch)}`).join(', ')}`).join(' · ')+
+        ' — keep files disjoint &amp; verify base HEAD before merging/committing</div>');
+    }
+    document.getElementById('alerts').innerHTML=alertHtml.join('');
+
+    // Apply kind filter to tables
+    const keep=b=>kindFilter==='all'||(b.kind||'team')===kindFilter;
+    const fActive=active.filter(keep), fStale=stale.filter(keep), fDone=done.filter(keep);
+
+    // Sections
+    let secHtml=`<div class="sec" style="margin-top:6px"><h2>Active runs (${fActive.length})</h2>${teamTable(fActive,true,sharedRepos)}</div>`;
+    if(fStale.length){
+      secHtml+=`<div class="sec"><h2>Stale / paused runs (${fStale.length})</h2>${teamTable(fStale,false,sharedRepos)}</div>`;
+    }
+    secHtml+=`<div class="sec"><h2 class="sec-toggle" data-toggle-completed="1"><span>${completedOpen?'▾':'▸'}</span>Completed runs (${fDone.length})</h2>${completedOpen?teamTable(fDone,false,sharedRepos):''}</div>`;
+    document.getElementById('sections').innerHTML=secHtml;
+    tickAges();
+  }
+  window._rerender=()=>renderMonitor(true);
+  window._ensureDetail=async bid=>{
+    try{
+      const r=await fetch(bid+'/status.json?t='+Date.now(),{cache:'no-store'});
+      if(!r.ok) return;
+      const raw=await r.text();
+      const prev=detailCache.get(bid);
+      if(!prev||prev.raw!==raw){
+        detailCache.set(bid,{raw,doc:JSON.parse(raw)});
+        renderMonitor(true);
+      }
+    }catch(_){}
+  };
+
+  async function tick(){
+    let idx;
+    try{
+      const r=await fetch('/batches.json?t='+Date.now(),{cache:'no-store'});
+      if(!r.ok) throw 0;
+      idx=await r.json();
+    }catch(e){
+      document.getElementById('meta').innerHTML='<span class="stale">no batches.json — run `.team-status/board index`</span>';
+      document.getElementById('age').textContent='';
+      return;
+    }
+    lastIndex=idx;
+    const batches=idx.batches||[];
+    const toFetch=batches.filter(b=>{
+      if(!b.done&&(Date.now()-(b.ts||0))<STALE_MS) return true;
+      if(openTeams.has(b.batch)){
+        const cached=detailCache.get(b.batch);
+        return !cached||(cached.doc&&cached.doc.ts!==b.ts);
+      }
+      return false;
+    });
+    await Promise.all(toFetch.map(async b=>{
+      try{
+        const r=await fetch(b.batch+'/status.json?t='+Date.now(),{cache:'no-store'});
+        if(!r.ok) return;
+        const raw=await r.text();
+        const prev=detailCache.get(b.batch);
+        if(!prev||prev.raw!==raw) detailCache.set(b.batch,{raw,doc:JSON.parse(raw)});
+      }catch(_){}
+    }));
+    renderMonitor(false);
+  }
+  tick();
+  setInterval(tick,1500);
+}
+
+function toggleLane(key){
+  if(openLanes.has(key)) openLanes.delete(key);
+  else openLanes.add(key);
+  if(window._rerender) window._rerender();
+}
+function toggleTeam(bid){
+  if(openTeams.has(bid)){
+    openTeams.delete(bid);
+    if(window._rerender) window._rerender();
+  }else{
+    openTeams.add(bid);
+    if(window._rerender) window._rerender();
+    if(window._ensureDetail) window._ensureDetail(bid);
+  }
+}
+
+document.addEventListener('click',e=>{
+  const b=e.target.closest('[data-copy]');
+  if(b){
+    const text=b.dataset.copy, old=b.textContent;
+    const done=()=>{b.textContent='copied';setTimeout(()=>{b.textContent=old;},900);};
+    if(navigator.clipboard&&navigator.clipboard.writeText){
+      navigator.clipboard.writeText(text).then(done,()=>{});
+    }
+    return;
+  }
+  const flt=e.target.closest('[data-kind-filter]');
+  if(flt){
+    kindFilter=flt.dataset.kindFilter;
+    if(window._rerender) window._rerender();
+    return;
+  }
+  const comp=e.target.closest('[data-toggle-completed]');
+  if(comp){
+    completedOpen=!completedOpen;
+    if(window._rerender) window._rerender();
+    return;
+  }
+  if(e.target.closest('a,button')) return;
+  if(window.getSelection&&window.getSelection().toString()) return;
+  const lrow=e.target.closest('tr.lane-row[data-lane-key]');
+  if(lrow){
+    toggleLane(lrow.dataset.laneKey);
+    return;
+  }
+  const trow=e.target.closest('tr.team-row[data-team]');
+  if(trow){
+    toggleTeam(trow.dataset.team);
+  }
+});
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'&&e.key!==' ') return;
+  if(e.target.closest('a,button')) return;
+  const lrow=e.target.closest('tr.lane-row[data-lane-key]');
+  if(lrow){
+    e.preventDefault();
+    const key=lrow.dataset.laneKey;
+    toggleLane(key);
+    const next=[...document.querySelectorAll('tr.lane-row')].find(r=>r.dataset.laneKey===key);
+    if(next) next.focus();
+    return;
+  }
+  const trow=e.target.closest('tr.team-row[data-team]');
+  if(trow){
+    e.preventDefault();
+    const bid=trow.dataset.team;
+    toggleTeam(bid);
+    const next=[...document.querySelectorAll('tr.team-row')].find(r=>r.dataset.team===bid);
+    if(next) next.focus();
+  }
+});
+
+if(batchParam) initSingleBatch(batchParam);
+else initMonitor();
+</script>
+</body>
+</html>

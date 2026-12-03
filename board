@@ -1,0 +1,1299 @@
+#!/usr/bin/env python3
+"""Workspace-wide agent status board CLI and hardened read-only HTTP server.
+
+Tracks multi-lane /team batches, single-item /ship runs, and loose standalone
+agents in one workspace monitor (http://127.0.0.1:<port>/).
+
+  board monitor                                # start/reuse server, print workspace monitor URL
+  board serve [--restart] [batch]              # start/reuse server, print batch URL
+  board stop                                   # stop the board server
+  board check [--items "..."] [--repo R]       # check active runs & overlaps
+  board index                                  # rebuild batches.json index
+  board init --batch B --repo R --base S --lanes "A=TH-022; B=..." [--kind team|ship|agent] [--title T] [--allow-overlap]
+  board init --batch B --repos "r1=main@sha1; r2=dev@sha2" --lanes "A=...; B=..."
+  board register --kind ship|agent --repo R [--base S] --items "BUG-1" [--title T] [--state b|r] [--id B] [--allow-overlap]
+  board agent start --repo R [--base S] [--task T] [--items "..."] [--worktree P] [--state r|b] [--id B] [--allow-overlap]
+  board agent update [--batch B] [--state S] [--note T] [--evidence E] [--items "..."] [--repo R] [--branch BR] [--worktree P]
+  board agent done [--batch B] [--evidence E] [--note T]
+  board agent fail [--batch B] [--note T] [--evidence E]
+  board use <batch>                            # bind an unbound session to a batch
+  board --batch <id> ...                       # explicit batch target (safe for subagents)
+  board A=r:th-022-029 C=d:81243ff             # lane=state[:evidence[:branch]]
+  board A=e B=e                                # mark lanes merged into review
+  board --repo A my-repo --repo-base my-repo main@sha1
+  board --brief A prompts/TH-022-029-x.md --worktree A <path> --session A ses_...
+  board --decision "text" --lane D             # durable decision log
+  board --standing "text"                      # batch-wide constraint / note
+  board --note C "blocker text"                # note / gate fact on a lane
+  board --state INT=d --note INT "4/5 merged"
+  board --done                                 # mark the batch/run complete
+  board show [--md]                            # compact summary / markdown table
+"""
+import fcntl
+import fnmatch
+import html
+import http.server
+import io
+import json
+import os
+import pathlib
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+
+CODE_DIR = pathlib.Path(__file__).resolve().parent
+
+
+def _resolve_root():
+    env = os.environ.get("AGENT_BOARD_DIR") or os.environ.get("BOARD_DIR")
+    if env:
+        return pathlib.Path(env).expanduser().resolve()
+    invoked_parent = pathlib.Path(os.path.abspath(__file__)).parent
+    if invoked_parent.resolve() == CODE_DIR and (CODE_DIR / ".git").exists():
+        cwd = pathlib.Path.cwd()
+        for base in (cwd, *cwd.parents):
+            cand = base / ".team-status"
+            if cand.is_dir():
+                return cand.resolve()
+    return invoked_parent
+
+
+ROOT = _resolve_root()
+CUR = ROOT / "current"
+SESS = ROOT / "sessions.json"
+INDEX_FILE = ROOT / "batches.json"
+LOCK = ROOT / ".lock"
+PID_FILE = ROOT / "pid"
+STALE_MS = 12 * 3600 * 1000
+ITEM_PREFIX_RE = re.compile(r"\b(BUG|EX-IDEA|MM-IDEA|TH|TD|IDEA)-(\d+)((?:\s*,\s*\d+)*)", re.IGNORECASE)
+KINDS = {"team": "team", "ship": "ship", "agent": "agent", "solo": "agent", "loose": "agent"}
+STATIC_ASSETS = frozenset({"index.html", "brief.html"})
+STATES = {
+    "q": "q", "queued": "q",
+    "b": "b", "briefing": "b",
+    "w": "w", "ready": "w", "brief-ready": "w", "waiting": "w",
+    "r": "r", "running": "r", "impl": "r", "implementing": "r",
+    "v": "v", "revising": "v", "rev": "v",
+    "d": "d", "done": "d",
+    "x": "x", "failed": "x", "fail": "x",
+    "e": "e", "merged": "e",
+}
+LABELS = {"q": "queued", "b": "briefing", "w": "brief-ready", "r": "implementing",
+          "v": "revising", "d": "done", "x": "failed", "e": "merged"}
+TRACKED_FIELDS = ("state", "repo", "items", "brief", "branch", "worktree", "session", "evidence", "note")
+
+BLOCKED_ROOT_NAMES = frozenset({
+    "board", "sessions.json", "port", "pid", "current", "briefs-root", "__pycache__",
+})
+SECRET_NAME_PATTERNS = (
+    "*.pem", "*.key", "*.p12", "*.pfx", "*.jks", "*.keystore",
+    "*.secret", "*.secret.*", "secrets.*",
+    "id_rsa*", "id_ed25519*", "credentials*",
+    "service.json", "cli.json",
+)
+
+
+def die(msg):
+    print(f"board: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+
+_LOCK_FH = None
+
+
+def lock():
+    """Serialise writers; load->mutate->rename is otherwise last-writer-wins."""
+    global _LOCK_FH
+    ROOT.mkdir(parents=True, exist_ok=True)
+    _LOCK_FH = open(LOCK, "a+")
+    fcntl.flock(_LOCK_FH, fcntl.LOCK_EX)
+    return _LOCK_FH
+
+
+def session_id():
+    return os.environ.get("OPENCODE_SESSION_ID", "")
+
+def bindings():
+    try:
+        return json.loads(SESS.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def extract_item_ids(text):
+    ids = set()
+    for m in ITEM_PREFIX_RE.finditer(text or ""):
+        prefix = m.group(1).upper()
+        ids.add(f"{prefix}-{m.group(2)}")
+        for extra in re.findall(r"\d+", m.group(3) or ""):
+            ids.add(f"{prefix}-{extra}")
+    return sorted(ids)
+
+
+def iter_batches(exclude=None):
+    found = []
+    try:
+        entries = list(ROOT.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if not entry.is_dir() or entry.name.startswith(".") or entry.name in BLOCKED_ROOT_NAMES:
+            continue
+        if exclude and entry.name == exclude:
+            continue
+        sp = entry / "status.json"
+        if not sp.is_file():
+            continue
+        try:
+            doc = json.loads(sp.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            found.append((entry.name, doc))
+    found.sort(key=lambda pair: (pair[1].get("ts") or 0, pair[0]), reverse=True)
+    return found
+
+
+def is_live_batch(doc, now_ms=None):
+    if doc.get("done"):
+        return False
+    if now_ms is None:
+        now_ms = int(time.time() * 1000)
+    ts = doc.get("ts") or 0
+    return (now_ms - ts) < STALE_MS
+
+
+def batch_item_map(doc):
+    claimed = {}
+    for lane in doc.get("lanes") or []:
+        lid = lane.get("id", "")
+        for item_id in extract_item_ids(lane.get("items", "")):
+            claimed.setdefault(item_id, lid)
+    return claimed
+
+
+def batch_owners(batch):
+    return sorted(sid for sid, b in bindings().items() if b == batch)
+
+
+def rebuild_index():
+    """Atomically write workspace-wide .team-status/batches.json (caller holds lock)."""
+    now_ms = int(time.time() * 1000)
+    sess_map = bindings()
+    by_batch = {}
+    for sid, b in sess_map.items():
+        by_batch.setdefault(b, []).append(sid)
+
+    rows = []
+    for bid, doc in iter_batches():
+        lanes = doc.get("lanes") or []
+        states = {}
+        for l in lanes:
+            st = l.get("state", "q")
+            states[st] = states.get(st, 0) + 1
+        repos = _effective_repos(doc)
+        kind = doc.get("kind") or "team"
+        title = doc.get("title") or ""
+        first_note = lanes[0].get("note", "") if len(lanes) == 1 else ""
+        first_ev = lanes[0].get("evidence", "") if len(lanes) == 1 else ""
+        rows.append({
+            "batch": doc.get("batch") or bid,
+            "kind": kind,
+            "title": title,
+            "done": bool(doc.get("done")),
+            "live": is_live_batch(doc, now_ms),
+            "ts": doc.get("ts") or 0,
+            "updated": doc.get("updated") or "",
+            "repo": doc.get("repo") or "",
+            "base": doc.get("base") or "",
+            "repos": repos,
+            "lane_count": len(lanes),
+            "states": states,
+            "items": sorted(batch_item_map(doc).keys()),
+            "note": first_note,
+            "evidence": first_ev,
+            "lead_sessions": sorted(by_batch.get(bid, [])),
+        })
+    payload = {
+        "ts": now_ms,
+        "updated": time.strftime("%H:%M"),
+        "batches": rows,
+    }
+    tmp = INDEX_FILE.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=1, ensure_ascii=False) + "\n")
+    tmp.replace(INDEX_FILE)
+    return payload
+
+
+def check_overlaps(item_ids, repo_names=None, exclude=None):
+    """Return (live_item_conflicts, stale_item_overlaps, live_repo_overlaps)."""
+    now_ms = int(time.time() * 1000)
+    want_items = set(item_ids or ())
+    want_repos = set(repo_names or ())
+    live_items = []
+    stale_items = []
+    live_repos = []
+    for bid, doc in iter_batches(exclude=exclude):
+        if doc.get("done"):
+            continue
+        live = is_live_batch(doc, now_ms)
+        if want_items:
+            claimed = batch_item_map(doc)
+            hit = sorted(want_items & set(claimed.keys()))
+            if hit:
+                entry = (bid, [(x, claimed[x]) for x in hit])
+                if live:
+                    live_items.append(entry)
+                else:
+                    stale_items.append(entry)
+        if want_repos and live:
+            other_repos = _effective_repos(doc)
+            rhit = sorted(want_repos & set(other_repos.keys()))
+            if rhit:
+                live_repos.append((bid, [(r, other_repos.get(r, "")) for r in rhit]))
+    return live_items, stale_items, live_repos
+
+
+def bind(batch, update_current=True):
+    """Bind the calling agent session to a batch, so concurrent leads never share one."""
+    sid = session_id()
+    if update_current:
+        tmp_cur = CUR.with_suffix(f".tmp.{os.getpid()}")
+        tmp_cur.write_text(batch + "\n")
+        tmp_cur.replace(CUR)
+    if not sid:
+        return
+    m = bindings()
+    m[sid] = batch
+    tmp = SESS.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(m, indent=1) + "\n")
+    tmp.replace(SESS)
+
+
+def current_batch(for_write=False):
+    env = os.environ.get("BOARD_BATCH")
+    if env:
+        return env
+    sid = session_id()
+    if sid:
+        b = bindings().get(sid)
+        if b:
+            return b
+        owned = [x for x in bindings().values()]
+        die(f"this session ({sid}) owns no batch; pass --batch <batch> or run `board use <batch>` "
+            f"(known: {', '.join(sorted(set(owned))) or 'none'})")
+    if for_write:
+        live = [bid for bid, doc in iter_batches() if is_live_batch(doc)]
+        if len(live) > 1:
+            die(f"multiple active batches ({', '.join(live)}); pass --batch <id> instead of relying on current")
+    if CUR.exists():
+        b = CUR.read_text().strip()
+        if b:
+            return b
+    die("no batch for this shell; pass --batch <batch>, run `board use <batch>`, or `board init ...`")
+
+
+def status_path(batch):
+    return ROOT / batch / "status.json"
+
+
+def load(batch):
+    p = status_path(batch)
+    if not p.exists():
+        die(f"no board at {p}; run `board init` first")
+    return p, json.loads(p.read_text())
+
+
+def save(p, d, update_index=True):
+    d["ts"] = int(time.time() * 1000)
+    d["updated"] = time.strftime("%H:%M")
+    tmp = p.with_suffix(f".tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n")
+    tmp.replace(p)
+    if update_index:
+        rebuild_index()
+
+
+def find_lane(d, lid):
+    for lane in d["lanes"]:
+        if lane["id"] == lid:
+            return lane
+    return None
+
+
+def lane_or_die(d, lid):
+    lane = find_lane(d, lid)
+    if lane is None:
+        known = ", ".join(x["id"] for x in d["lanes"]) or "none"
+        die(f"unknown lane {lid!r} (known: {known}); add it with --add")
+    return lane
+
+
+def parse_repos_spec(spec):
+    repos = {}
+    for chunk in spec.split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            die(f"repo spec {chunk!r} must be repo=branch@sha")
+        rname, rbase = chunk.split("=", 1)
+        rname, rbase = rname.strip(), rbase.strip()
+        if not rname:
+            die(f"empty repo name in {chunk!r}")
+        repos[rname] = rbase
+    return repos
+
+
+def sync_legacy_repo_fields(d):
+    repos = d.get("repos") or {}
+    if len(repos) == 1:
+        rname, rbase = next(iter(repos.items()))
+        d["repo"], d["base"] = rname, rbase
+    elif len(repos) > 1:
+        d["repo"] = ", ".join(repos.keys())
+        d["base"] = ""
+
+
+def _new_lane(lid, items, now, ts_str, state="q"):
+    return {
+        "id": lid, "repo": "", "items": items, "state": state,
+        "brief": "", "branch": "", "worktree": "", "session": "",
+        "evidence": "", "note": "", "at": now,
+        "history": [{"at": now, "t": ts_str, "kind": "init", "state": state}],
+    }
+
+
+def _next_batch_id(prefix):
+    base = f"{prefix}-{time.strftime('%Y%m%d-%H%M')}"
+    if not status_path(base).exists():
+        return base
+    n = 2
+    while status_path(f"{base}-{n}").exists():
+        n += 1
+    return f"{base}-{n}"
+
+
+def _format_item_hits(hits):
+    return "; ".join(
+        f"{bid} ({', '.join(f'{item}@{lid}' for item, lid in pairs)})"
+        for bid, pairs in hits
+    )
+
+
+def _check_and_warn_overlaps(batch, item_ids, repo_names, allow_overlap=False):
+    live_items, stale_items, live_repos = check_overlaps(item_ids, repo_names, exclude=batch)
+    if stale_items:
+        print(f"board: warning: stale open run(s) also list items: {_format_item_hits(stale_items)} "
+              "(run `board --batch <old> --done` if abandoned)", file=sys.stderr)
+    if live_repos:
+        rdesc = "; ".join(
+            f"{bid} ({', '.join(f'{r}@{b}' if b else r for r, b in rpairs)})"
+            for bid, rpairs in live_repos
+        )
+        print(f"board: warning: active run(s) also target repo(s): {rdesc} "
+              "(keep files disjoint and verify base HEAD before merging/committing)", file=sys.stderr)
+    if live_items:
+        msg = f"item overlap with active run(s): {_format_item_hits(live_items)}"
+        if allow_overlap:
+            print(f"board: warning: {msg} (--allow-overlap)", file=sys.stderr)
+        else:
+            die(f"{msg}; exclude overlapping items or pass --allow-overlap")
+
+
+def _normalize_worktree(val):
+    wt_root = pathlib.Path(
+        os.environ.get("AGENT_BOARD_WORKTREES")
+        or os.environ.get("BOARD_WORKTREES")
+        or str(ROOT.parent / ".worktrees")
+    )
+    norm = val[2:] if val.startswith("./") else val
+    if norm.startswith(".worktrees/"):
+        norm = str(wt_root / norm[len(".worktrees/"):])
+    if not pathlib.Path(norm).is_dir():
+        print(
+            f"board: warning: worktree {norm!r} does not exist on disk "
+            "(did `git -C <repo> worktree add` receive a relative path?)",
+            file=sys.stderr,
+        )
+    return norm
+
+
+def cmd_init(a):
+    lock()
+    opts = {"batch": None, "repo": "", "base": "", "repos": "", "lanes": "",
+            "kind": "team", "title": "", "force": False, "allow_overlap": False}
+    i = 0
+    while i < len(a):
+        if a[i] == "--force":
+            opts["force"] = True
+            i += 1
+        elif a[i] == "--allow-overlap":
+            opts["allow_overlap"] = True
+            i += 1
+        elif a[i].startswith("--") and i + 1 < len(a):
+            opts[a[i][2:]] = a[i + 1]
+            i += 2
+        else:
+            die(f"bad argument {a[i]!r}")
+    if not opts["batch"]:
+        die("init needs --batch")
+    kind = KINDS.get((opts["kind"] or "team").lower())
+    if kind is None:
+        die(f"unknown --kind {opts['kind']!r}; use team, ship, or agent")
+    batch = opts["batch"]
+    p = status_path(batch)
+    if p.exists():
+        if not opts["force"]:
+            die(f"{p} already exists; choose a distinct --batch id (or use --force on your own batch)")
+        try:
+            existing = json.loads(p.read_text())
+        except (OSError, ValueError):
+            existing = {}
+        sid = session_id()
+        owners = batch_owners(batch)
+        other_owners = [o for o in owners if not sid or o != sid]
+        if existing and is_live_batch(existing) and other_owners:
+            die(f"refusing --force on active batch {batch!r} owned by another session ({', '.join(other_owners)})")
+    repos = {}
+    if opts["repos"]:
+        repos.update(parse_repos_spec(opts["repos"]))
+    if opts["repo"]:
+        repos[opts["repo"]] = opts["base"]
+    now = int(time.time() * 1000)
+    ts_str = time.strftime("%H:%M:%S")
+    lanes = []
+    for chunk in opts["lanes"].split(";"):
+        chunk = chunk.strip()
+        if not chunk:
+            continue
+        if "=" not in chunk:
+            die(f"lane spec {chunk!r} must be ID=items")
+        lid, items = chunk.split("=", 1)
+        lanes.append(_new_lane(lid.strip(), items.strip(), now, ts_str))
+    if not lanes:
+        die("init needs --lanes")
+
+    new_items = sorted({iid for l in lanes for iid in extract_item_ids(l["items"])})
+    _check_and_warn_overlaps(batch, new_items, repos.keys(), allow_overlap=opts["allow_overlap"])
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"batch": batch, "kind": kind, "title": opts["title"],
+           "repo": opts["repo"], "base": opts["base"], "repos": repos,
+           "done": False, "lanes": lanes, "decisions": [], "notes": []}
+    sync_legacy_repo_fields(doc)
+    save(p, doc, update_index=False)
+    bind(batch)
+    rebuild_index()
+    print(f"board {batch}: {len(lanes)} lanes ({kind})")
+
+
+def _register_single_lane(kind, opts):
+    lock()
+    batch = opts.get("id") or opts.get("batch") or _next_batch_id(kind)
+    p = status_path(batch)
+    if p.exists():
+        die(f"{p} already exists; pass a distinct --id")
+    default_state = "b" if kind == "ship" else ("r" if kind == "agent" else "q")
+    raw_state = opts.get("state") or default_state
+    state = STATES.get(raw_state.lower())
+    if state is None:
+        die(f"unknown state {raw_state!r}; use q b w r v d x e")
+    repos = {}
+    if opts.get("repos"):
+        repos.update(parse_repos_spec(opts["repos"]))
+    if opts.get("repo"):
+        repos[opts["repo"]] = opts.get("base") or ""
+    items_text = opts.get("items") or opts.get("task") or opts.get("title") or ("ad-hoc" if kind == "agent" else "")
+    if not items_text:
+        die(f"{kind} registration needs --items or --task")
+    title = opts.get("title") or opts.get("task") or ""
+
+    new_items = extract_item_ids(items_text)
+    _check_and_warn_overlaps(batch, new_items, repos.keys(), allow_overlap=opts.get("allow_overlap", False))
+
+    now = int(time.time() * 1000)
+    ts_str = time.strftime("%H:%M:%S")
+    lane = _new_lane("A", items_text, now, ts_str, state=state)
+    if opts.get("repo"):
+        lane["repo"] = opts["repo"]
+    if opts.get("note") or opts.get("task"):
+        lane["note"] = opts.get("note") or opts.get("task")
+    if opts.get("brief"):
+        lane["brief"] = opts["brief"]
+    if opts.get("branch"):
+        lane["branch"] = opts["branch"]
+    if opts.get("worktree"):
+        lane["worktree"] = _normalize_worktree(opts["worktree"])
+    sid = opts.get("session") or session_id()
+    if sid:
+        lane["session"] = sid
+    init_changes = {k: lane[k] for k in ("repo", "brief", "branch", "worktree", "session", "note") if lane.get(k)}
+    if init_changes:
+        lane["history"][0]["changes"] = init_changes
+
+    p.parent.mkdir(parents=True, exist_ok=True)
+    doc = {"batch": batch, "kind": kind, "title": title,
+           "repo": opts.get("repo", ""), "base": opts.get("base", ""), "repos": repos,
+           "done": False, "lanes": [lane], "decisions": [], "notes": []}
+    sync_legacy_repo_fields(doc)
+    save(p, doc, update_index=False)
+    bind(batch)
+    rebuild_index()
+    print(f"board {batch}: A={state} ({kind})")
+
+
+def cmd_register(a):
+    opts = {"kind": "ship", "allow_overlap": False}
+    i = 0
+    while i < len(a):
+        if a[i] == "--allow-overlap":
+            opts["allow_overlap"] = True
+            i += 1
+        elif a[i].startswith("--") and i + 1 < len(a):
+            opts[a[i][2:]] = a[i + 1]
+            i += 2
+        else:
+            die(f"bad register argument {a[i]!r}")
+    kind = KINDS.get((opts.get("kind") or "ship").lower())
+    if kind is None:
+        die(f"unknown --kind {opts.get('kind')!r}; use team, ship, or agent")
+    _register_single_lane(kind, opts)
+
+
+def cmd_agent(a):
+    if not a:
+        die("agent needs subcommand: start | update | done | fail")
+    sub = a[0]
+    rest = a[1:]
+    if sub == "start":
+        opts = {"allow_overlap": False}
+        i = 0
+        while i < len(rest):
+            if rest[i] == "--allow-overlap":
+                opts["allow_overlap"] = True
+                i += 1
+            elif rest[i].startswith("--") and i + 1 < len(rest):
+                opts[rest[i][2:]] = rest[i + 1]
+                i += 2
+            else:
+                die(f"bad agent start argument {rest[i]!r}")
+        _register_single_lane("agent", opts)
+        return
+
+    if sub not in ("update", "done", "fail"):
+        die(f"unknown agent subcommand {sub!r}; use start, update, done, or fail")
+
+    opts = {"allow_overlap": False}
+    i = 0
+    while i < len(rest):
+        if rest[i] == "--allow-overlap":
+            opts["allow_overlap"] = True
+            i += 1
+        elif rest[i].startswith("--") and i + 1 < len(rest):
+            opts[rest[i][2:]] = rest[i + 1]
+            i += 2
+        else:
+            die(f"bad agent {sub} argument {rest[i]!r}")
+
+    if opts.get("batch"):
+        os.environ["BOARD_BATCH"] = opts["batch"]
+    batch = current_batch(for_write=True)
+    sid = session_id()
+    if sid:
+        owned = bindings().get(sid)
+        if owned and owned != batch:
+            die(f"session {sid} owns batch {owned!r}; refusing to mutate {batch!r}")
+
+    lock()
+    p, d = load(batch)
+    lane = lane_or_die(d, "A")
+    now = int(time.time() * 1000)
+    ts_str = time.strftime("%H:%M:%S")
+    prev = {k: lane.get(k, "") for k in TRACKED_FIELDS}
+
+    if sub == "done":
+        lane["state"] = "d"
+        d["done"] = True
+    elif sub == "fail":
+        lane["state"] = "x"
+        d["done"] = True
+    elif opts.get("state"):
+        st = STATES.get(opts["state"].lower())
+        if st is None:
+            die(f"unknown state {opts['state']!r}; use q b w r v d x e")
+        lane["state"] = st
+
+    if "items" in opts:
+        new_ids = extract_item_ids(opts["items"])
+        if new_ids:
+            _check_and_warn_overlaps(batch, new_ids, None, allow_overlap=opts["allow_overlap"])
+        lane["items"] = opts["items"]
+    if "title" in opts:
+        d["title"] = opts["title"]
+    if "note" in opts:
+        lane["note"] = opts["note"]
+    if "evidence" in opts:
+        lane["evidence"] = opts["evidence"]
+    if "branch" in opts:
+        lane["branch"] = opts["branch"]
+    if "repo" in opts:
+        lane["repo"] = opts["repo"]
+        repos = d.setdefault("repos", {})
+        if opts["repo"] not in repos:
+            repos[opts["repo"]] = opts.get("base", "")
+            sync_legacy_repo_fields(d)
+    if "worktree" in opts:
+        lane["worktree"] = _normalize_worktree(opts["worktree"]) if opts["worktree"] else ""
+
+    lane["at"] = now
+    state_changed = lane["state"] != prev["state"]
+    diff = {k: lane.get(k, "") for k in TRACKED_FIELDS
+            if k != "state" and lane.get(k, "") != prev.get(k, "")}
+    if state_changed or diff:
+        ev = {"at": now, "t": ts_str, "state": lane["state"]}
+        if state_changed and prev["state"]:
+            ev["from"] = prev["state"]
+        if diff:
+            ev["changes"] = diff
+        lane.setdefault("history", []).append(ev)
+
+    save(p, d)
+    suffix = " (done)" if d.get("done") else ""
+    print(f"{batch} A={lane['state']}{suffix}")
+
+
+def cmd_use(a):
+    lock()
+    if not a:
+        die("use needs a batch id")
+    batch = a[0]
+    if not status_path(batch).exists():
+        die(f"no board at {status_path(batch)}")
+    sid = session_id()
+    if sid:
+        owned = bindings().get(sid)
+        if owned and owned != batch and status_path(owned).exists():
+            try:
+                owned_doc = json.loads(status_path(owned).read_text())
+            except (OSError, ValueError):
+                owned_doc = {}
+            if owned_doc and is_live_batch(owned_doc):
+                die(f"session {sid} already owns active batch {owned!r}; pass --batch {batch} for one-off read access")
+    bind(batch, update_current=not bool(sid))
+    rebuild_index()
+    print(f"bound to {batch}")
+
+
+def cmd_index(_a):
+    lock()
+    payload = rebuild_index()
+    print(f"indexed {len(payload['batches'])} batches -> {INDEX_FILE}")
+
+
+def cmd_check(a):
+    items_arg = ""
+    repos_arg = ""
+    exclude = ""
+    i = 0
+    while i < len(a):
+        if a[i] == "--items" and i + 1 < len(a):
+            items_arg = a[i + 1]
+            i += 2
+        elif a[i] == "--repo" and i + 1 < len(a):
+            repos_arg = a[i + 1]
+            i += 2
+        elif a[i] == "--exclude" and i + 1 < len(a):
+            exclude = a[i + 1]
+            i += 2
+        else:
+            die(f"bad check argument {a[i]!r}; use [--items \"...\"] [--repo r1,r2] [--exclude <batch>]")
+
+    now_ms = int(time.time() * 1000)
+    open_live = []
+    open_stale = []
+    for bid, doc in iter_batches(exclude=exclude):
+        if doc.get("done"):
+            continue
+        repos = _effective_repos(doc)
+        kind = doc.get("kind") or "team"
+        rdesc = ", ".join(f"{r}@{b}" if b else r for r, b in repos.items()) or "—"
+        claimed = sorted(batch_item_map(doc).keys())
+        line = f"  [{kind}] {bid}  repos=[{rdesc}]  items=[{', '.join(claimed) or 'none'}]  updated={doc.get('updated', '?')}"
+        if is_live_batch(doc, now_ms):
+            open_live.append(line)
+        else:
+            open_stale.append(line)
+
+    if open_live:
+        print(f"ACTIVE BATCHES ({len(open_live)}):")
+        for line in open_live:
+            print(line)
+    else:
+        print("ACTIVE BATCHES (0)")
+    if open_stale:
+        print(f"STALE OPEN BATCHES ({len(open_stale)}, >12h):")
+        for line in open_stale:
+            print(line)
+
+    want_items = extract_item_ids(items_arg) if items_arg else []
+    want_repos = [r.strip() for r in repos_arg.split(",") if r.strip()] if repos_arg else []
+    live_items, stale_items, live_repos = check_overlaps(want_items, want_repos, exclude=exclude)
+    if stale_items:
+        print(f"STALE-OVERLAP: {_format_item_hits(stale_items)}")
+    if live_repos:
+        rdesc = "; ".join(
+            f"{bid} ({', '.join(f'{r}@{b}' if b else r for r, b in rpairs)})"
+            for bid, rpairs in live_repos
+        )
+        print(f"REPO-OVERLAP: {rdesc}")
+    if live_items:
+        print(f"CONFLICT: {_format_item_hits(live_items)}")
+        sys.exit(1)
+    print("CHECK: OK")
+
+
+def apply_update(d, token):
+    m = re.match(r"^([A-Z][A-Za-z0-9_.-]*)=([a-zA-Z-]+)(?::([^:]*))?(?::([^:]*))?$", token)
+    if not m:
+        die(f"bad lane update {token!r}; want ID=state[:evidence[:branch]]")
+    lid, state, evidence, branch = m.groups()
+    state = STATES.get(state.lower())
+    if state is None:
+        die(f"unknown state {m.group(2)!r}; use q b w r v d x e")
+    lane = lane_or_die(d, lid)
+    lane["state"] = state
+    if evidence is not None and evidence != "":
+        lane["evidence"] = evidence
+    if branch is not None and branch != "":
+        lane["branch"] = branch
+    return lid
+
+
+def ensure_links():
+    """Expose briefs and worktrees inside the served tree."""
+    def link(name, src):
+        link = ROOT / name
+        try:
+            if link.is_symlink():
+                if link.resolve() == src.resolve():
+                    return
+                link.unlink()
+            elif link.exists():
+                return
+            link.symlink_to(src.resolve())
+        except OSError:
+            pass
+
+    src = None
+    if os.environ.get("AGENT_BOARD_BRIEFS") or os.environ.get("BOARD_BRIEFS"):
+        src = pathlib.Path(os.environ.get("AGENT_BOARD_BRIEFS") or os.environ["BOARD_BRIEFS"])
+    elif (ROOT / "briefs-root").exists():
+        src = pathlib.Path((ROOT / "briefs-root").read_text().strip())
+    if src and src.is_dir():
+        link("briefs", src)
+
+    wt = pathlib.Path(
+        os.environ.get("AGENT_BOARD_WORKTREES")
+        or os.environ.get("BOARD_WORKTREES")
+        or str(ROOT.parent / ".worktrees")
+    )
+    if wt.is_dir():
+        link("worktrees", wt)
+
+
+def _is_secret_name(name):
+    low = name.lower()
+    if low == "__pycache__" or name.startswith("."):
+        return True
+    return any(fnmatch.fnmatch(low, pat) for pat in SECRET_NAME_PATTERNS)
+
+
+def _allowed_roots():
+    root_res = ROOT.resolve()
+    briefs = (ROOT / "briefs").resolve() if (ROOT / "briefs").exists() else None
+    wt = (ROOT / "worktrees").resolve() if (ROOT / "worktrees").exists() else None
+    return root_res, briefs, wt
+
+
+def _is_path_allowed(url_parts, fs_path):
+    """Enforce dotfile/secret blocking and symlink containment within allowed roots."""
+    if not url_parts:
+        return True
+    if len(url_parts) == 1 and url_parts[0] in BLOCKED_ROOT_NAMES:
+        return False
+    for part in url_parts:
+        if part in ("", ".", "..") or "\\" in part or _is_secret_name(part):
+            return False
+
+    try:
+        resolved = fs_path.resolve()
+    except OSError:
+        return False
+
+    # Allow static UI assets (index.html, brief.html) served from CODE_DIR
+    if len(url_parts) == 1 and url_parts[0] in STATIC_ASSETS:
+        code_asset = (CODE_DIR / url_parts[0]).resolve()
+        if resolved == code_asset:
+            return True
+
+    root_res, briefs_res, wt_res = _allowed_roots()
+    head = url_parts[0]
+    if head == "briefs":
+        allowed = briefs_res
+    elif head == "worktrees":
+        allowed = wt_res
+    else:
+        allowed = root_res
+    if allowed is None:
+        return False
+    if not resolved.is_relative_to(allowed):
+        return False
+    rel_parts = resolved.relative_to(allowed).parts
+    if any(_is_secret_name(p) for p in rel_parts):
+        return False
+    return True
+
+
+class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
+class SafeBoardHandler(http.server.SimpleHTTPRequestHandler):
+    """Read-only HTTP handler blocking dotfiles, secrets, and out-of-tree symlinks."""
+
+    def translate_path(self, path):
+        raw = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
+        parts = [p for p in raw.split("/") if p]
+        if not parts:
+            cand = ROOT / "index.html"
+            if cand.exists():
+                return str(cand)
+            return str(CODE_DIR / "index.html")
+        if len(parts) == 1 and parts[0] in STATIC_ASSETS:
+            cand = ROOT / parts[0]
+            if cand.exists():
+                return str(cand)
+            return str(CODE_DIR / parts[0])
+        return super().translate_path(path)
+
+    def _url_parts(self):
+        raw = urllib.parse.unquote(urllib.parse.urlsplit(self.path).path)
+        if "\\" in raw:
+            return None
+        return [p for p in raw.split("/") if p]
+
+    def _check_access(self):
+        parts = self._url_parts()
+        if parts is None:
+            return False
+        fs_path = pathlib.Path(self.translate_path(self.path))
+        return _is_path_allowed(parts, fs_path)
+
+    def send_head(self):
+        if not self._check_access():
+            self.send_error(403, "Forbidden")
+            return None
+        return super().send_head()
+
+    def list_directory(self, path):
+        parts = self._url_parts()
+        if parts is None or not _is_path_allowed(parts, pathlib.Path(path)):
+            self.send_error(403, "Forbidden")
+            return None
+        try:
+            entries = sorted(os.listdir(path), key=lambda s: s.lower())
+        except OSError:
+            self.send_error(404, "No permission to list directory")
+            return None
+
+        dir_path = pathlib.Path(path)
+        items = []
+        for name in entries:
+            if not _is_path_allowed(parts + [name], dir_path / name):
+                continue
+            full = dir_path / name
+            display = name + ("/" if full.is_dir() else "")
+            href = urllib.parse.quote(name, errors="surrogatepass") + ("/" if full.is_dir() else "")
+            items.append(f'<li><a href="{href}">{html.escape(display, quote=False)}</a></li>')
+
+        title = html.escape(urllib.parse.unquote(urllib.parse.urlsplit(self.path).path), quote=False)
+        body = (
+            f"<!doctype html><html><head><meta charset='utf-8'><title>{title}</title></head>"
+            f"<body><h2>Index of {title}</h2><hr><ul>{''.join(items)}</ul><hr></body></html>\n"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        return io.BytesIO(body)
+
+    def log_message(self, format, *args):
+        return
+
+
+def _is_board_pid(pid):
+    try:
+        cmdline = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "ignore")
+    except OSError:
+        return False
+    return ("_httpd" in cmdline and "board" in cmdline) or ("http.server" in cmdline and ".team-status" in cmdline)
+
+
+def stop_server():
+    stopped = False
+    if PID_FILE.exists():
+        try:
+            pid = int(PID_FILE.read_text().strip())
+            if _is_board_pid(pid):
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(30):
+                    if not _is_board_pid(pid):
+                        break
+                    time.sleep(0.05)
+                stopped = True
+        except (ValueError, OSError):
+            pass
+        try:
+            PID_FILE.unlink()
+        except OSError:
+            pass
+    return stopped
+
+
+def cmd_stop(_a):
+    if stop_server():
+        print("stopped board server")
+    else:
+        print("no tracked board server running")
+
+
+def cmd_httpd(a):
+    if not a:
+        die("_httpd needs <port>")
+    port = int(a[0])
+    ensure_links()
+    PID_FILE.write_text(f"{os.getpid()}\n")
+
+    def _handler(*args, **kwargs):
+        return SafeBoardHandler(*args, directory=str(ROOT), **kwargs)
+
+    httpd = _ReusableThreadingHTTPServer(("127.0.0.1", port), _handler)
+
+    def _shutdown(_sig, _frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        httpd.serve_forever()
+    finally:
+        httpd.server_close()
+        try:
+            if PID_FILE.exists() and PID_FILE.read_text().strip() == str(os.getpid()):
+                PID_FILE.unlink()
+        except OSError:
+            pass
+
+
+def _ensure_server(restart=False, exclude_batch=None):
+    port_file = ROOT / "port"
+    ensure_links()
+
+    def listening(port):
+        with socket.socket() as s:
+            s.settimeout(0.2)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+
+    if restart:
+        others = [bid for bid, doc in iter_batches(exclude=exclude_batch) if is_live_batch(doc)]
+        if others:
+            print(f"board: warning: restarting shared server while other active batch(es) exist: {', '.join(others)}",
+                  file=sys.stderr)
+        stop_server()
+
+    port = None
+    if not restart and port_file.exists():
+        try:
+            cand = int(port_file.read_text().strip())
+            if listening(cand):
+                port = cand
+        except ValueError:
+            pass
+    if port is None:
+        preferred = []
+        if port_file.exists():
+            try:
+                preferred.append(int(port_file.read_text().strip()))
+            except ValueError:
+                pass
+        for cand in preferred + [p for p in range(8765, 8776) if p not in preferred]:
+            if not listening(cand):
+                port = cand
+                break
+        if port is None:
+            die("no free port in 8765-8775")
+        port_file.write_text(str(port) + "\n")
+        env = dict(os.environ)
+        env["AGENT_BOARD_DIR"] = str(ROOT)
+        subprocess.Popen(
+            [sys.executable, str(CODE_DIR / "board"), "_httpd", str(port)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            env=env, start_new_session=True,
+        )
+        for _ in range(50):
+            if listening(port):
+                break
+            time.sleep(0.1)
+        else:
+            die("server did not start")
+    return port
+
+
+def cmd_serve(a):
+    restart = "--restart" in a
+    rest = [x for x in a if x != "--restart"]
+    batch = rest[0] if rest and not rest[0].startswith("-") else current_batch()
+    port = _ensure_server(restart=restart, exclude_batch=batch)
+    print(f"http://127.0.0.1:{port}/?batch={batch}")
+
+
+def cmd_monitor(a):
+    restart = "--restart" in a
+    lock()
+    rebuild_index()
+    port = _ensure_server(restart=restart)
+    print(f"http://127.0.0.1:{port}/")
+
+
+def age_of(lane, d):
+    at = lane.get("at") or d.get("ts") or 0
+    m = int((time.time() * 1000 - at) / 60000)
+    return "" if m < 1 else f"{m}m"
+
+
+def _effective_repos(d):
+    repos = d.get("repos")
+    if isinstance(repos, dict) and repos:
+        return repos
+    if d.get("repo"):
+        return {d["repo"]: d.get("base", "")}
+    return {}
+
+
+def cmd_show(a, batch):
+    p, d = load(batch)
+    repos = _effective_repos(d)
+    multi = len(repos) > 1 or any(l.get("repo") for l in d["lanes"])
+    if "--md" in a:
+        if multi:
+            print("| # | Repo | Items | State | Brief | Branch | Evidence | Note |")
+            print("|---|---|---|---|---|---|---|---|")
+            for l in d["lanes"]:
+                print(f"| {l['id']} | {l.get('repo') or '—'} | {l['items']} | {LABELS.get(l['state'], l['state'])} | "
+                      f"{l['brief'] or '—'} | {l['branch'] or '—'} | {l['evidence'] or '—'} | "
+                      f"{l['note'] or '—'} |")
+            return
+        print("| # | Items | State | Brief | Branch | Evidence | Note |")
+        print("|---|---|---|---|---|---|---|")
+        for l in d["lanes"]:
+            print(f"| {l['id']} | {l['items']} | {LABELS.get(l['state'], l['state'])} | "
+                  f"{l['brief'] or '—'} | {l['branch'] or '—'} | {l['evidence'] or '—'} | "
+                  f"{l['note'] or '—'} |")
+        return
+    if len(repos) > 1:
+        hdr = " | ".join(f"{r} @ {b}" if b else r for r, b in repos.items())
+    else:
+        hdr = f"{d.get('repo','')} @ {d.get('base','')}"
+    print(f"{d['batch']} {hdr} updated {d.get('updated','')}")
+    for l in d["lanes"]:
+        age = age_of(l, d)
+        rtag = f"[{l['repo']}] " if (multi and l.get("repo")) else ""
+        print(f"  {l['id']:<4} {l['state']} {age:>4}  {rtag}{l['items']:<28} {l['evidence']} {l['note']}")
+    for x in d.get("decisions", []):
+        print(f"  [{x['t']}] {x.get('lane','')}: {x['text']}")
+
+
+def main(argv):
+    if not argv:
+        die(__doc__)
+    if argv[0] == "_httpd":
+        return cmd_httpd(argv[1:])
+    if argv[0] == "stop":
+        return cmd_stop(argv[1:])
+    if argv[0] == "serve":
+        return cmd_serve(argv[1:])
+    if argv[0] == "monitor":
+        return cmd_monitor(argv[1:])
+    if argv[0] == "init":
+        return cmd_init(argv[1:])
+    if argv[0] == "register":
+        return cmd_register(argv[1:])
+    if argv[0] == "agent":
+        return cmd_agent(argv[1:])
+    if argv[0] == "use":
+        return cmd_use(argv[1:])
+    if argv[0] == "check":
+        return cmd_check(argv[1:])
+    if argv[0] == "index":
+        return cmd_index(argv[1:])
+    if "--batch" in argv:
+        i = argv.index("--batch")
+        if i + 1 >= len(argv):
+            die("--batch needs a batch id")
+        os.environ["BOARD_BATCH"] = argv[i + 1]
+        del argv[i:i + 2]
+
+    if not argv:
+        die("nothing to do")
+    if argv[0] == "show":
+        return cmd_show(argv[1:], current_batch(for_write=False))
+
+    allow_overlap = False
+    if "--allow-overlap" in argv:
+        allow_overlap = True
+        argv = [x for x in argv if x != "--allow-overlap"]
+
+    batch = current_batch(for_write=True)
+    sid = session_id()
+    if sid:
+        owned = bindings().get(sid)
+        if owned and owned != batch:
+            die(f"session {sid} owns batch {owned!r}; refusing to mutate {batch!r}")
+    lock()
+    p, d = load(batch)
+
+    now = int(time.time() * 1000)
+    ts_str = time.strftime("%H:%M:%S")
+    before = {l["id"]: {k: l.get(k, "") for k in TRACKED_FIELDS} for l in d["lanes"]}
+    lane_decisions = []
+
+    i = 0
+    touched = []
+    changed = False
+    while i < len(argv):
+        tok = argv[i]
+        if tok.startswith("--"):
+            key = tok[2:]
+            if key == "done":
+                d["done"] = True
+                changed = True
+                i += 1
+                continue
+            if key == "add":
+                # --add ID "items"
+                if i + 2 >= len(argv):
+                    die("--add needs <ID> <items>")
+                lid, items = argv[i + 1], argv[i + 2]
+                add_ids = extract_item_ids(items)
+                if add_ids:
+                    live_items, stale_items, _ = check_overlaps(add_ids, exclude=batch)
+                    if stale_items:
+                        print(f"board: warning: stale open batch(es) also list items: {_format_item_hits(stale_items)}",
+                              file=sys.stderr)
+                    if live_items:
+                        msg = f"item overlap with active batch(es): {_format_item_hits(live_items)}"
+                        if allow_overlap:
+                            print(f"board: warning: {msg} (--allow-overlap)", file=sys.stderr)
+                        else:
+                            die(f"{msg}; exclude overlapping items or pass --allow-overlap")
+                lane = _new_lane(lid, items, now, ts_str)
+                d["lanes"].append(lane)
+                before[lid] = {k: lane.get(k, "") for k in TRACKED_FIELDS}
+                touched.append(lid)
+                i += 3
+                continue
+            if key == "repo-base":
+                if i + 2 >= len(argv):
+                    die("--repo-base needs <repo> <branch@sha>")
+                rname, rbase = argv[i + 1], argv[i + 2]
+                repos = d.setdefault("repos", {})
+                if not repos and d.get("repo"):
+                    repos[d["repo"]] = d.get("base", "")
+                repos[rname] = rbase
+                sync_legacy_repo_fields(d)
+                changed = True
+                i += 3
+                continue
+            if key in ("decision", "standing", "note", "brief", "evidence", "branch",
+                       "worktree", "session", "state", "items", "repo"):
+                if key in ("decision", "standing"):
+                    if i + 1 >= len(argv):
+                        die(f"--{key} needs text")
+                    text = argv[i + 1]
+                    lane = ""
+                    j = i + 2
+                    if j + 1 < len(argv) and argv[j] == "--lane":
+                        lane = argv[j + 1]
+                        lane_or_die(d, lane)
+                        j += 2
+                    if key == "standing":
+                        d.setdefault("notes", []).append({"t": time.strftime("%H:%M"), "text": text})
+                    else:
+                        d.setdefault("decisions", []).append(
+                            {"t": time.strftime("%H:%M"), "lane": lane, "text": text})
+                        if lane:
+                            lane_decisions.append((lane, text))
+                    changed = True
+                    i = j
+                    continue
+                if i + 2 >= len(argv):
+                    die(f"--{key} needs <lane> <value>")
+                lid = argv[i + 1]
+                val = argv[i + 2]
+                lane = lane_or_die(d, lid)
+                if key == "state":
+                    st = STATES.get(val.lower())
+                    if st is None:
+                        die(f"unknown state {val!r}; use q b w r v d x e")
+                    lane["state"] = st
+                elif key == "worktree" and val:
+                    lane[key] = _normalize_worktree(val)
+                else:
+                    lane[key] = val
+                touched.append(lid)
+                i += 3
+                continue
+            die(f"unknown flag {tok!r}")
+        apply_update(d, tok)
+        touched.append(tok.split("=", 1)[0])
+        i += 1
+
+    if not touched and not changed:
+        die("nothing to update")
+    if touched:
+        ids = set(touched)
+        for lane in d["lanes"]:
+            lid = lane["id"]
+            if lid not in ids:
+                continue
+            lane["at"] = now
+            prev = before.get(lid, {})
+            prev_state = prev.get("state", "")
+            new_state = lane["state"]
+            state_changed = new_state != prev_state
+            diff = {k: lane.get(k, "") for k in TRACKED_FIELDS
+                    if k != "state" and lane.get(k, "") != prev.get(k, "")}
+            if state_changed or diff:
+                ev = {"at": now, "t": ts_str, "state": new_state}
+                if state_changed and prev_state:
+                    ev["from"] = prev_state
+                if diff:
+                    ev["changes"] = diff
+                lane.setdefault("history", []).append(ev)
+    for lid, text in lane_decisions:
+        lane = lane_or_die(d, lid)
+        lane.setdefault("history", []).append({
+            "at": now, "t": ts_str, "kind": "decision",
+            "state": lane["state"], "text": text,
+        })
+    save(p, d)
+    print(" ".join(f"{l['id']}={l['state']}" for l in d["lanes"] if l["id"] in touched))
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

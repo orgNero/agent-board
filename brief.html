@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>brief</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;padding:16px 22px 60px;background:#12141a;color:#d7dae0;font:13px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace}
+header{position:sticky;top:0;background:#12141a;border-bottom:1px solid #2a2f3a;padding:6px 0 8px;margin-bottom:12px;display:flex;gap:14px;align-items:baseline}
+h1{font-size:13px;margin:0;color:#fff;font-weight:600}
+a{color:#8fb7ff;text-decoration:none;font-size:12px}
+a:hover{text-decoration:underline}
+pre{white-space:pre-wrap;word-break:break-word;max-width:98ch;margin:0}
+em{color:#ff7b86;font-style:normal}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="name">brief</h1>
+  <a id="src" href="#" target="_blank" rel="noopener">raw</a>
+  <a href="javascript:history.back()">back</a>
+</header>
+<pre id="body">loading…</pre>
+<script>
+const raw=new URLSearchParams(location.search).get('f')||'';
+const norm=raw.replace(/\\/g,'/');
+const m=norm.match(/(?:^|\/)prompts\/(.+)$/);
+const parts=(m?m[1]:norm).split('/').filter(Boolean);
+const safe=parts.length&&!parts.some(x=>x==='.'||x==='..');
+const rel=safe?parts.join('/'):'';
+const encPath=ps=>ps.map(encodeURIComponent).join('/');
+const display=safe?parts[parts.length-1]:'brief';
+document.title=display;
+document.getElementById('name').textContent=rel||'brief';
+async function loadBrief(){
+  if(!safe){
+    document.getElementById('body').innerHTML='<em>invalid brief path</em>';
+    return;
+  }
+  const primary='/briefs/'+encPath(parts);
+  document.getElementById('src').href=primary;
+  let r=await fetch(primary);
+  if(r.status===404&&parts.length===1){
+    const arch='/briefs/_archive/'+encodeURIComponent(parts[0]);
+    const r2=await fetch(arch);
+    if(r2.ok){
+      r=r2;
+      document.getElementById('src').href=arch;
+      document.getElementById('name').textContent='_archive/'+parts[0];
+    }
+  }
+  if(!r.ok) throw new Error(r.status+' '+r.statusText);
+  document.getElementById('body').textContent=await r.text();
+}
+loadBrief().catch(e=>{
+  document.getElementById('body').innerHTML='<em>'+String(e).replace(/[<>&]/g,'')+'</em>';
+});
+</script>
+</body>
+</html>

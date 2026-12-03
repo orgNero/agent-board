@@ -1,0 +1,174 @@
+# agent-board
+
+Lightweight, zero-dependency workspace monitor and status board for AI agent runs: multi-lane `/team` batches, single-item `/ship` runs, and loose/standalone agents — all tracked in one local browser dashboard with cross-agent isolation guardrails.
+
+## Features
+
+- **Workspace Monitor (`http://127.0.0.1:<port>/`):** live overview of all active, stale (`>12h`), and completed runs across `/team`, `/ship`, and loose `agent` sessions, with kind filter pills, per-stage KPIs, shared-repo warnings, and item-conflict alerts.
+- **Single-Run Board (`http://127.0.0.1:<port>/?batch=<id>`):** dedicated view for one batch/run with clickable brief and worktree links, copyable session IDs, decisions, and standing notes.
+- **Per-Lane Event History:** clicking any lane row (in either view) expands an inline chronological timeline showing state transitions, step durations, past session IDs (preserving both `brief-writer` and `implementer` sessions), notes, and lane-scoped decisions.
+- **Cross-Agent Isolation Guardrails:** prevents concurrent leads, `/ship` runs, loose agents, and subagents from hijacking each other's boards, items, or base checkouts.
+- **Hardened Read-Only HTTP Server:** binds only to `127.0.0.1`, blocks dotfiles (`.git`, `.env`, etc.), secret filename patterns, `sessions.json`, and out-of-tree symlinks (`403 Forbidden`).
+
+---
+
+## Architecture
+
+Keep the **code repo** (`agent-board/`) separate from your workspace's **runtime state directory** (`.team-status/`):
+
+```text
+~/repos/agent-board/              # git repo (this project)
+├── board                         # CLI + hardened HTTP server (stdlib Python 3)
+├── index.html                    # Workspace Monitor + Single-Run Board UI
+├── brief.html                    # Read-only brief viewer
+├── README.md
+└── tests/test_board.py
+
+<workspace>/.team-status/         # runtime state only (not a git repo)
+├── board -> ~/repos/agent-board/board
+├── index.html -> ~/repos/agent-board/index.html
+├── brief.html -> ~/repos/agent-board/brief.html
+├── briefs -> <path/to/prompts>   # auto-created by `board serve`/`monitor`
+├── worktrees -> <workspace>/.worktrees
+├── batches.json                  # workspace-wide live index (atomic)
+├── sessions.json                 # OPENCODE_SESSION_ID -> batch ownership map
+├── current                       # fallback for single-batch shells
+├── .lock                         # flock serializing concurrent writers
+└── <batch-id>/status.json        # per-run state + lane event history
+```
+
+### State Directory Resolution
+
+`board` determines its runtime state directory (`ROOT`) in this order:
+1. `AGENT_BOARD_DIR` (or `BOARD_DIR`) environment variable, if set.
+2. Parent directory of the invoked symlink (e.g. `<workspace>/.team-status/board` → `<workspace>/.team-status`).
+3. When invoked directly from inside the `agent-board` git repo, walks up from `cwd` looking for `.team-status/`.
+
+Static UI assets (`index.html`, `brief.html`) are served from the `agent-board` code directory automatically even if only `board` is symlinked.
+
+### Environment Variables
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `AGENT_BOARD_DIR` / `BOARD_DIR` | Runtime state directory | Symlink parent / `<workspace>/.team-status` |
+| `AGENT_BOARD_BRIEFS` / `BOARD_BRIEFS` | Briefs directory linked as `briefs/` | `<ROOT>/briefs-root` file, if present |
+| `AGENT_BOARD_WORKTREES` / `BOARD_WORKTREES` | Worktrees root linked as `worktrees/` | `<ROOT>/../.worktrees` |
+| `OPENCODE_SESSION_ID` | Session ownership key (set by OpenCode) | *(unbound shell)* |
+| `BOARD_BATCH` | Explicit batch override (same as `--batch`) | *(unset)* |
+
+---
+
+## Wiring Into a Workspace
+
+### 1. Link `agent-board` into your workspace
+
+```bash
+mkdir -p <workspace>/.team-status
+ln -sfn /path/to/agent-board/board      <workspace>/.team-status/board
+ln -sfn /path/to/agent-board/index.html <workspace>/.team-status/index.html
+ln -sfn /path/to/agent-board/brief.html <workspace>/.team-status/brief.html
+
+# Optional: point briefs viewer at your prompts/briefs folder
+echo "/path/to/prompts" > <workspace>/.team-status/briefs-root
+
+# Start (or reuse) the server and print the Workspace Monitor URL
+<workspace>/.team-status/board monitor
+```
+
+### 2. Wire `/team` (multi-lane orchestrator)
+
+In your lead agent prompt (e.g. `~/.config/opencode/agents/lead.md`) and `/team` command (`~/.config/opencode/commands/team.md`):
+
+- **Phase 0 (pre-flight):** run `.team-status/board check` before proposing lanes. Exclude items already claimed by an active run, and call out any shared-repo overlap.
+- **Init before serve:**
+  ```bash
+  .team-status/board init --batch <YYYYMMDD-HHMM> --repo <repo> --base "<branch>@<sha>" --lanes "A=BUG-101; B=BUG-102"
+  .team-status/board serve
+  ```
+  - Never pass `--restart` to `board serve` during normal runs (it bounces the shared server for other live runs).
+  - If two leads start in the same minute, append a suffix (e.g. `-b`) instead of `--force`.
+- **Pipelined lane transitions:**
+  - Launch brief-writer: `.team-status/board A=b --brief A prompts/BUG-101.md --session A <sid>`
+  - Brief ready, implementer slot free: transition directly `A=r --worktree A <abs-path> --session A <impl-sid>`
+  - Brief ready, implementer cap full: `A=w` (`brief-ready`; never use `d` for a finished brief)
+  - Committed: `A=d:<short-sha>` (or `A=x --note A "<blocker>"`)
+  - Merged into review: `A=e`
+  - Decisions & standing notes: `--decision "<text>" --lane A`, `--standing "<text>"`
+- **Subagents (`register-sync`):** always pass `--batch <batch>` explicitly (`.team-status/board --batch <batch> show --md`, `.team-status/board --batch <batch> --brief A prompts/_archive/...`) — never call `board use` or rely on `.team-status/current`.
+- **Closing merge:** verify `git rev-parse --short HEAD` still equals `<pinned-sha>` before merging `team/<batch>/review` into `<base-branch>`, then run `.team-status/board --done`.
+
+### 3. Wire `/ship` (single-item workflow separate from `/team`)
+
+In your shipper agent (`~/.config/opencode/agents/shipper.md`) and `/ship` command (`~/.config/opencode/commands/ship.md`):
+
+```bash
+# 1. Pre-flight check for active item/repo claims
+.team-status/board check --items "<ID>" --repo "<repo>"
+
+# 2. Register the /ship run (auto-generates ship-YYYYMMDD-HHMM, binds session)
+.team-status/board register --kind ship --repo "<repo>" --base "<branch>@<sha>" --items "<ID>"
+.team-status/board serve
+
+# 3. Update milestones
+.team-status/board A=w --brief A prompts/<ID>.md
+.team-status/board A=r --session A <impl-session-id>
+.team-status/board A=d:<short-sha>
+.team-status/board --add AUD "diff review" AUD=r --session AUD <rev-session-id>
+.team-status/board AUD=d
+.team-status/board --brief A prompts/_archive/<ID>.md --done
+```
+
+### 4. Wire Loose / Standalone Agents
+
+For ad-hoc sessions (default `build` agent, debugging sessions, standalone scripts) that edit code outside `/team` and `/ship`, add a short rule in your global `AGENTS.md`:
+
+```bash
+# 1. Check active teams/ships/agents in the target repo
+.team-status/board check --repo "<repo>" [--items "<ID>"]
+
+# 2. Register on the monitor
+.team-status/board agent start --repo "<repo>" --base "<branch>@<sha>" --task "<short summary>" [--items "<ID>"]
+
+# 3. Optional progress updates
+.team-status/board agent update --note "reproducing edge case in parser"
+
+# 4. Close out (releases item/repo claims immediately)
+.team-status/board agent done --evidence "<short-sha>" --note "fixed & tests green"
+# or:
+.team-status/board agent fail --note "<blocker>"
+```
+
+---
+
+## Cross-Agent Isolation Guardrails
+
+1. **Session ownership (`sessions.json`):** every `init` / `register` / `agent start` binds `OPENCODE_SESSION_ID` to that run.
+2. **Cross-session mutation block:** a session bound to run `A` is refused from mutating run `B`, even if `--batch B` is passed (read-only `show` / `check` remain allowed).
+3. **Fail-closed `current` fallback:** if `OPENCODE_SESSION_ID` is unset and no `--batch` is given, mutating commands refuse to guess `.team-status/current` whenever >1 live run is active.
+4. **Safe `board use`:** refuses to rebind a session that already owns a live run, and never overwrites `.team-status/current` when `OPENCODE_SESSION_ID` is set.
+5. **Active item claim lock:** `init`, `register`, `agent start`, and `--add` parse item IDs (`BUG-186`, `BUG-187,188`, `EX-IDEA-019`, `TH-022`, `TD-007`, etc.) and hard-block collisions with live runs (`done: false` and updated `<12h` ago) unless `--allow-overlap` is explicitly passed. Stale open runs (`>12h`) warn instead of deadlocking.
+6. **Protected `--force`:** `board init --force` refuses to overwrite a live run owned by another session.
+7. **Shared-repo visibility:** concurrent live runs targeting the same repo trigger a stderr warning in `board` and an amber banner on the Workspace Monitor.
+
+---
+
+## States Reference
+
+| Code | Label | Meaning |
+|---|---|---|
+| `q` | `queued` | Not started yet (or chained lane waiting on predecessor `d`) |
+| `b` | `briefing` | Brief authoring in flight |
+| `w` | `brief-ready` | Brief `READY` (or `BRIEF: direct`), waiting for an implementer slot |
+| `r` | `implementing` | Implementation / active agent work in flight |
+| `v` | `revising` | Revision / follow-up pass |
+| `d` | `done` | Implementation committed (or meta lane `INT`/`AUD`/`M-*`/`SYNC` complete) — never used for finished briefs |
+| `x` | `failed` | Blocked or failed |
+| `e` | `merged` | Merged into pair-merge or review branch |
+
+---
+
+## Testing
+
+```bash
+python3 -m unittest discover -s tests -v
+```
