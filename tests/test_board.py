@@ -239,6 +239,8 @@ class AgentBoardTest(unittest.TestCase):
             "init", "--batch", "20261203-1200", "--repo", "app",
             "--lanes", "A=JIRA-1; B=JIRA-2", sid="ses_lead",
         )
+        indexed_ts = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+                      if r["batch"] == "20261203-1200"][0]["ts"]
         self.run_board("A=r", "--session", "A", "ses_child_a", sid="ses_lead")
         self.run_board("B=r", "--session", "B", "ses_child_b", sid="ses_lead")
 
@@ -272,6 +274,26 @@ class AgentBoardTest(unittest.TestCase):
         self.assertGreater(lane_a["heartbeat_at"], 0)
         pulses = [ev for ev in lane_a["history"] if ev.get("kind") == "pulse"]
         self.assertEqual([p["text"] for p in pulses], ["reading brief", "running pytest"])
+
+        # Regression (BUG-001): a token-less pulse must still refresh the cached index row
+        row = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+               if r["batch"] == "20261203-1200"][0]
+        self.assertEqual(row["ts"], doc["ts"])
+        self.assertGreater(row["ts"], indexed_ts)
+        self.assertTrue(row["live"])
+        self.assertFalse(row["done"])
+
+        # Positive control: a token-bearing pulse still records usage in the same row
+        self.run_board(
+            "pulse", "--tokens-in", "1000", "--tokens-out", "100", "token sync",
+            sid="ses_child_a",
+        )
+        doc = json.loads((self.state / "20261203-1200" / "status.json").read_text())
+        row = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+               if r["batch"] == "20261203-1200"][0]
+        self.assertEqual(row["ts"], doc["ts"])
+        self.assertEqual(row["tokens"], {"in": 1000, "out": 100, "cache": 0, "reasoning": 0})
+        self.assertEqual(doc["usage"]["ses_child_a"]["in"], 1000)
 
         # Parent transitions A -> d: clears activity/heartbeat and blocks further pulses
         self.run_board("A=d:abc1234", sid="ses_lead")

@@ -437,14 +437,13 @@ def load(batch):
     return p, json.loads(p.read_text())
 
 
-def save(p, d, update_index=True):
+def save(p, d):
     d["ts"] = int(time.time() * 1000)
     d["updated"] = time.strftime("%H:%M")
     tmp = p.with_suffix(f".tmp.{os.getpid()}")
     tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(p)
-    if update_index:
-        rebuild_index()
+    rebuild_index()
 
 
 def find_lane(d, lid):
@@ -606,8 +605,9 @@ def cmd_init(a):
            "repo": opts["repo"], "base": opts["base"], "repos": repos,
            "done": False, "lanes": lanes, "decisions": [], "notes": []}
     sync_legacy_repo_fields(doc)
-    save(p, doc, update_index=False)
+    save(p, doc)
     bind(batch)
+    # save() already refreshed the row; rebind so its lead_sessions reflects bindings()
     rebuild_index()
     print(f"board {batch}: {len(lanes)} lanes ({kind})")
 
@@ -661,8 +661,9 @@ def _register_single_lane(kind, opts):
            "repo": opts.get("repo", ""), "base": opts.get("base", ""), "repos": repos,
            "done": False, "lanes": [lane], "decisions": [], "notes": []}
     sync_legacy_repo_fields(doc)
-    save(p, doc, update_index=False)
+    save(p, doc)
     bind(batch)
+    # save() already refreshed the row; rebind so its lead_sessions reflects bindings()
     rebuild_index()
     print(f"board {batch}: A={state} ({kind})")
 
@@ -881,14 +882,13 @@ def cmd_pulse(a):
             drop = set(pulse_indices[:-MAX_PULSE_HISTORY])
             lane["history"] = [ev for idx, ev in enumerate(hist) if idx not in drop]
 
-    usage_changed = False
     if tok:
-        usage_changed = _record_usage(
+        _record_usage(
             d, sid, lane["id"], now,
             tok.get("in", 0), tok.get("out", 0),
             tok.get("cache", 0), tok.get("reasoning", 0),
         )
-    save(p, d, update_index=usage_changed)
+    save(p, d)
     print(f"pulse {batch}/{lane['id']}: {text}")
 
 
@@ -967,7 +967,7 @@ def cmd_usage(a):
             tmp.replace(p)
             rebuild_index()
         else:
-            save(p, d, update_index=True)
+            save(p, d)
     print(f"usage {batch}/{resolved_lane} ({sid}): in={tok['in']} out={tok['out']}")
 
 
