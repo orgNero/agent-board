@@ -40,13 +40,15 @@ class AgentBoardTest(unittest.TestCase):
     def run_board(self, *args, sid=None, expect=0, extra_env=None, board_path=None):
         env = {
             k: v for k, v in os.environ.items()
-            if k not in ("OPENCODE_SESSION_ID", "BOARD_BATCH", "AGENT_BOARD_DIR",
-                         "BOARD_DIR", "AGENT_BOARD_BRIEFS", "BOARD_BRIEFS",
-                         "AGENT_BOARD_WORKTREES", "BOARD_WORKTREES")
+            if k not in ("AGENT_BOARD_SESSION_ID", "OPENCODE_SESSION_ID",
+                         "CLAUDE_SESSION_ID", "CODEX_SESSION_ID", "BOARD_BATCH",
+                         "AGENT_BOARD_DIR", "BOARD_DIR", "AGENT_BOARD_BRIEFS",
+                         "BOARD_BRIEFS", "AGENT_BOARD_WORKTREES", "BOARD_WORKTREES",
+                         "AGENT_BOARD_ITEM_REGEX")
         }
         env["AGENT_BOARD_BRIEFS"] = str(self.briefs)
         if sid is not None:
-            env["OPENCODE_SESSION_ID"] = sid
+            env["AGENT_BOARD_SESSION_ID"] = sid
         if extra_env:
             env.update(extra_env)
         cmd = [sys.executable, str(board_path or self.board), *args]
@@ -202,6 +204,32 @@ class AgentBoardTest(unittest.TestCase):
             "--items", "TD-007", "--id", "ship-stale-ok", sid="ses_s", expect=0,
         )
         self.assertIn("stale open run", r.stderr)
+
+    def test_harness_agnostic_sessions_and_generic_item_ids(self):
+        # Claude Code session claims generic Jira & GitHub IDs; lowercase prose like phase-1 ignored
+        self.run_board(
+            "init", "--batch", "20261203-1100", "--repo", "app",
+            "--lanes", "A=JIRA-42,43 phase-1; B=GH-99",
+            extra_env={"CLAUDE_SESSION_ID": "claude_abc"},
+        )
+        # Codex session blocked on JIRA-43, allowed on phase-1 (not an issue ID)
+        r = self.run_board(
+            "agent", "start", "--repo", "app", "--task", "phase-1 refactor",
+            "--items", "JIRA-43", "--id", "agent-codex",
+            extra_env={"CODEX_SESSION_ID": "codex_xyz"}, expect=2,
+        )
+        self.assertIn("JIRA-43@A", r.stderr)
+        self.run_board(
+            "agent", "start", "--repo", "app", "--task", "phase-1 refactor",
+            "--id", "agent-codex",
+            extra_env={"CODEX_SESSION_ID": "codex_xyz"}, expect=0,
+        )
+        # Codex session cannot mutate Claude session's batch
+        r = self.run_board(
+            "--batch", "20261203-1100", "A=x",
+            extra_env={"CODEX_SESSION_ID": "codex_xyz"}, expect=2,
+        )
+        self.assertIn("refusing to mutate", r.stderr)
 
 
 if __name__ == "__main__":

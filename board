@@ -69,7 +69,14 @@ INDEX_FILE = ROOT / "batches.json"
 LOCK = ROOT / ".lock"
 PID_FILE = ROOT / "pid"
 STALE_MS = 12 * 3600 * 1000
-ITEM_PREFIX_RE = re.compile(r"\b(BUG|EX-IDEA|MM-IDEA|TH|TD|IDEA)-(\d+)((?:\s*,\s*\d+)*)", re.IGNORECASE)
+DEFAULT_ITEM_RE = r"\b([A-Z]{2,}(?:-[A-Z0-9]+)*)-(\d+)((?:\s*,\s*\d+)*)\b"
+ITEM_PREFIX_RE = re.compile(os.environ.get("AGENT_BOARD_ITEM_REGEX") or DEFAULT_ITEM_RE)
+SESSION_ENV_VARS = (
+    "AGENT_BOARD_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_SESSION_ID",
+)
 KINDS = {"team": "team", "ship": "ship", "agent": "agent", "solo": "agent", "loose": "agent"}
 STATIC_ASSETS = frozenset({"index.html", "brief.html"})
 STATES = {
@@ -115,7 +122,11 @@ def lock():
 
 
 def session_id():
-    return os.environ.get("OPENCODE_SESSION_ID", "")
+    for key in SESSION_ENV_VARS:
+        val = os.environ.get(key, "").strip()
+        if val:
+            return val
+    return ""
 
 def bindings():
     try:

@@ -31,7 +31,7 @@ Keep the **code repo** (`agent-board/`) separate from your workspace's **runtime
 ├── briefs -> <path/to/prompts>   # auto-created by `board serve`/`monitor`
 ├── worktrees -> <workspace>/.worktrees
 ├── batches.json                  # workspace-wide live index (atomic)
-├── sessions.json                 # OPENCODE_SESSION_ID -> batch ownership map
+├── sessions.json                 # session ID -> batch ownership map
 ├── current                       # fallback for single-batch shells
 ├── .lock                         # flock serializing concurrent writers
 └── <batch-id>/status.json        # per-run state + lane event history
@@ -53,7 +53,8 @@ Static UI assets (`index.html`, `brief.html`) are served from the `agent-board` 
 | `AGENT_BOARD_DIR` / `BOARD_DIR` | Runtime state directory | Symlink parent / `<workspace>/.team-status` |
 | `AGENT_BOARD_BRIEFS` / `BOARD_BRIEFS` | Briefs directory linked as `briefs/` | `<ROOT>/briefs-root` file, if present |
 | `AGENT_BOARD_WORKTREES` / `BOARD_WORKTREES` | Worktrees root linked as `worktrees/` | `<ROOT>/../.worktrees` |
-| `OPENCODE_SESSION_ID` | Session ownership key (set by OpenCode) | *(unbound shell)* |
+| `AGENT_BOARD_SESSION_ID` | Harness-agnostic session ownership key (also auto-reads `OPENCODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_SESSION_ID`) | *(unbound shell)* |
+| `AGENT_BOARD_ITEM_REGEX` | Custom regex for extracting claimed item IDs | `\b([A-Z]{2,}(?:-[A-Z0-9]+)*)-(\d+)((?:\s*,\s*\d+)*)\b` |
 | `BOARD_BATCH` | Explicit batch override (same as `--batch`) | *(unset)* |
 
 ---
@@ -75,9 +76,9 @@ echo "/path/to/prompts" > <workspace>/.team-status/briefs-root
 <workspace>/.team-status/board monitor
 ```
 
-### 2. Wire `/team` (multi-lane orchestrator)
+### 2. Wire multi-lane team orchestrators (e.g. `/team`)
 
-In your lead agent prompt (e.g. `~/.config/opencode/agents/lead.md`) and `/team` command (`~/.config/opencode/commands/team.md`):
+Works with any agent harness (OpenCode, Claude Code, Codex, Antigravity, or custom orchestrators). In your coordinator/lead prompt:
 
 - **Phase 0 (pre-flight):** run `.team-status/board check` before proposing lanes. Exclude items already claimed by an active run, and call out any shared-repo overlap.
 - **Init before serve:**
@@ -97,9 +98,9 @@ In your lead agent prompt (e.g. `~/.config/opencode/agents/lead.md`) and `/team`
 - **Subagents (`register-sync`):** always pass `--batch <batch>` explicitly (`.team-status/board --batch <batch> show --md`, `.team-status/board --batch <batch> --brief A prompts/_archive/...`) — never call `board use` or rely on `.team-status/current`.
 - **Closing merge:** verify `git rev-parse --short HEAD` still equals `<pinned-sha>` before merging `team/<batch>/review` into `<base-branch>`, then run `.team-status/board --done`.
 
-### 3. Wire `/ship` (single-item workflow separate from `/team`)
+### 3. Wire single-item workflows (e.g. `/ship`)
 
-In your shipper agent (`~/.config/opencode/agents/shipper.md`) and `/ship` command (`~/.config/opencode/commands/ship.md`):
+In your single-item shipper/worker prompt:
 
 ```bash
 # 1. Pre-flight check for active item/repo claims
@@ -142,11 +143,11 @@ For ad-hoc sessions (default `build` agent, debugging sessions, standalone scrip
 
 ## Cross-Agent Isolation Guardrails
 
-1. **Session ownership (`sessions.json`):** every `init` / `register` / `agent start` binds `OPENCODE_SESSION_ID` to that run.
+1. **Session ownership (`sessions.json`):** every `init` / `register` / `agent start` binds the active session ID (`AGENT_BOARD_SESSION_ID`, or auto-detected `OPENCODE_SESSION_ID` / `CLAUDE_SESSION_ID` / `CODEX_SESSION_ID`) to that run.
 2. **Cross-session mutation block:** a session bound to run `A` is refused from mutating run `B`, even if `--batch B` is passed (read-only `show` / `check` remain allowed).
-3. **Fail-closed `current` fallback:** if `OPENCODE_SESSION_ID` is unset and no `--batch` is given, mutating commands refuse to guess `.team-status/current` whenever >1 live run is active.
-4. **Safe `board use`:** refuses to rebind a session that already owns a live run, and never overwrites `.team-status/current` when `OPENCODE_SESSION_ID` is set.
-5. **Active item claim lock:** `init`, `register`, `agent start`, and `--add` parse item IDs (`BUG-186`, `BUG-187,188`, `EX-IDEA-019`, `TH-022`, `TD-007`, etc.) and hard-block collisions with live runs (`done: false` and updated `<12h` ago) unless `--allow-overlap` is explicitly passed. Stale open runs (`>12h`) warn instead of deadlocking.
+3. **Fail-closed `current` fallback:** if no session ID env var is set and no `--batch` is given, mutating commands refuse to guess `.team-status/current` whenever >1 live run is active.
+4. **Safe `board use`:** refuses to rebind a session that already owns a live run, and never overwrites `.team-status/current` when a session ID env var is set.
+5. **Active item claim lock:** `init`, `register`, `agent start`, and `--add` parse uppercase tracker IDs (`JIRA-42`, `GH-99`, `LIN-7`, `BUG-186`, `BUG-187,188`, `EX-IDEA-019`, etc., or `AGENT_BOARD_ITEM_REGEX`) and hard-block collisions with live runs (`done: false` and updated `<12h` ago) unless `--allow-overlap` is explicitly passed. Stale open runs (`>12h`) warn instead of deadlocking.
 6. **Protected `--force`:** `board init --force` refuses to overwrite a live run owned by another session.
 7. **Shared-repo visibility:** concurrent live runs targeting the same repo trigger a stderr warning in `board` and an amber banner on the Workspace Monitor.
 
