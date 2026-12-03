@@ -239,6 +239,48 @@ def _parse_nonneg_int(flag, val):
     return n
 
 
+def _parse_flags(args, allowed, command, usage, boolean_flags=(), defaults=None):
+    """Strict flag parser: unknown flags and bare tokens are fatal (exit 2)."""
+    opts = dict(defaults or {})
+    booleans = set(boolean_flags)
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if not tok.startswith("--"):
+            die(f"bad {command} argument {tok!r}")
+        key = tok[2:].replace("-", "_")
+        if key in booleans:
+            opts[key] = True
+            i += 1
+        elif key in allowed:
+            if i + 1 >= len(args):
+                die(f"{tok} needs a value")
+            opts[key] = args[i + 1]
+            i += 2
+        else:
+            die(f"unknown {command} flag {tok!r}; use {usage}")
+    return opts
+
+
+INIT_FLAGS = frozenset({"batch", "repo", "base", "repos", "lanes", "kind", "title"})
+INIT_USAGE = ('[--batch B] [--repo R] [--base S] [--repos "r=br@sha"] [--lanes "..."] '
+              '[--kind team|ship|agent] [--title T] [--allow-overlap] [--force]')
+REGISTER_FLAGS = frozenset({"kind", "id", "batch", "state", "repos", "repo", "base", "items",
+                            "task", "title", "note", "brief", "branch", "worktree", "session"})
+REGISTER_USAGE = ('[--kind ship|agent] [--repo R] [--base S] [--items "..."] [--title T] '
+                  '[--state S] [--id B] [--note T] [--brief P] [--branch BR] [--worktree P] '
+                  '[--session S] [--repos "r=br@sha"] [--batch B] [--task T] [--allow-overlap]')
+AGENT_START_FLAGS = REGISTER_FLAGS - {"kind"}
+AGENT_START_USAGE = ('[--repo R] [--base S] [--task T] [--items "..."] [--worktree P] '
+                     '[--state r|b] [--id B] [--note T] [--brief P] [--branch BR] '
+                     '[--session S] [--repos "r=br@sha"] [--batch B] [--allow-overlap]')
+AGENT_UPDATE_FLAGS = frozenset({"batch", "state", "items", "title", "note", "evidence",
+                                "branch", "repo", "base", "worktree"})
+AGENT_UPDATE_USAGE = ('[--batch B] [--state S] [--note T] [--evidence E] [--items "..."] '
+                      '[--title T] [--repo R] [--base S] [--branch BR] [--worktree P] '
+                      '[--allow-overlap]')
+
+
 def rebuild_index():
     """Atomically write workspace-wide .team-status/batches.json (caller holds lock)."""
     now_ms = int(time.time() * 1000)
@@ -353,6 +395,22 @@ def current_batch(for_write=False):
         live = [bid for bid, doc in iter_batches() if is_live_batch(doc)]
         if len(live) > 1:
             die(f"multiple active batches ({', '.join(live)}); pass --batch <id> instead of relying on current")
+        try:
+            cur = CUR.read_text().strip()
+        except OSError:
+            cur = ""
+        if cur:
+            cur_doc = _batch_doc(cur)
+            if cur_doc and is_live_batch(cur_doc):
+                return cur
+            if cur_doc is None:
+                die(f"current points at unknown batch {cur!r}; pass --batch <batch>")
+            if len(live) == 1:
+                print(f"board: warning: current points at inactive batch {cur!r}; "
+                      f"writing to the only live batch {live[0]!r} (pass --batch to override)",
+                      file=sys.stderr)
+                return live[0]
+            die(f"current points at inactive batch {cur!r}; pass --batch {cur} to write to it explicitly")
     if CUR.exists():
         b = CUR.read_text().strip()
         if b:
@@ -364,6 +422,14 @@ def status_path(batch):
     return ROOT / batch / "status.json"
 
 
+def _batch_doc(batch):
+    try:
+        doc = json.loads(status_path(batch).read_text())
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) else None
+
+
 def load(batch):
     p = status_path(batch)
     if not p.exists():
@@ -371,14 +437,13 @@ def load(batch):
     return p, json.loads(p.read_text())
 
 
-def save(p, d, update_index=True):
+def save(p, d):
     d["ts"] = int(time.time() * 1000)
     d["updated"] = time.strftime("%H:%M")
     tmp = p.with_suffix(f".tmp.{os.getpid()}")
     tmp.write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n")
     tmp.replace(p)
-    if update_index:
-        rebuild_index()
+    rebuild_index()
 
 
 def find_lane(d, lid):
@@ -488,21 +553,12 @@ def _normalize_worktree(val):
 
 def cmd_init(a):
     lock()
-    opts = {"batch": None, "repo": "", "base": "", "repos": "", "lanes": "",
-            "kind": "team", "title": "", "force": False, "allow_overlap": False}
-    i = 0
-    while i < len(a):
-        if a[i] == "--force":
-            opts["force"] = True
-            i += 1
-        elif a[i] == "--allow-overlap":
-            opts["allow_overlap"] = True
-            i += 1
-        elif a[i].startswith("--") and i + 1 < len(a):
-            opts[a[i][2:]] = a[i + 1]
-            i += 2
-        else:
-            die(f"bad argument {a[i]!r}")
+    opts = _parse_flags(
+        a, INIT_FLAGS, "init", INIT_USAGE,
+        boolean_flags=("force", "allow_overlap"),
+        defaults={"batch": None, "repo": "", "base": "", "repos": "", "lanes": "",
+                  "kind": "team", "title": "", "force": False, "allow_overlap": False},
+    )
     if not opts["batch"]:
         die("init needs --batch")
     kind = KINDS.get((opts["kind"] or "team").lower())
@@ -549,8 +605,9 @@ def cmd_init(a):
            "repo": opts["repo"], "base": opts["base"], "repos": repos,
            "done": False, "lanes": lanes, "decisions": [], "notes": []}
     sync_legacy_repo_fields(doc)
-    save(p, doc, update_index=False)
+    save(p, doc)
     bind(batch)
+    # save() already refreshed the row; rebind so its lead_sessions reflects bindings()
     rebuild_index()
     print(f"board {batch}: {len(lanes)} lanes ({kind})")
 
@@ -604,24 +661,19 @@ def _register_single_lane(kind, opts):
            "repo": opts.get("repo", ""), "base": opts.get("base", ""), "repos": repos,
            "done": False, "lanes": [lane], "decisions": [], "notes": []}
     sync_legacy_repo_fields(doc)
-    save(p, doc, update_index=False)
+    save(p, doc)
     bind(batch)
+    # save() already refreshed the row; rebind so its lead_sessions reflects bindings()
     rebuild_index()
     print(f"board {batch}: A={state} ({kind})")
 
 
 def cmd_register(a):
-    opts = {"kind": "ship", "allow_overlap": False}
-    i = 0
-    while i < len(a):
-        if a[i] == "--allow-overlap":
-            opts["allow_overlap"] = True
-            i += 1
-        elif a[i].startswith("--") and i + 1 < len(a):
-            opts[a[i][2:]] = a[i + 1]
-            i += 2
-        else:
-            die(f"bad register argument {a[i]!r}")
+    opts = _parse_flags(
+        a, REGISTER_FLAGS, "register", REGISTER_USAGE,
+        boolean_flags=("allow_overlap",),
+        defaults={"kind": "ship", "allow_overlap": False},
+    )
     kind = KINDS.get((opts.get("kind") or "ship").lower())
     if kind is None:
         die(f"unknown --kind {opts.get('kind')!r}; use team, ship, or agent")
@@ -634,34 +686,22 @@ def cmd_agent(a):
     sub = a[0]
     rest = a[1:]
     if sub == "start":
-        opts = {"allow_overlap": False}
-        i = 0
-        while i < len(rest):
-            if rest[i] == "--allow-overlap":
-                opts["allow_overlap"] = True
-                i += 1
-            elif rest[i].startswith("--") and i + 1 < len(rest):
-                opts[rest[i][2:]] = rest[i + 1]
-                i += 2
-            else:
-                die(f"bad agent start argument {rest[i]!r}")
+        opts = _parse_flags(
+            rest, AGENT_START_FLAGS, "agent start", AGENT_START_USAGE,
+            boolean_flags=("allow_overlap",),
+            defaults={"allow_overlap": False},
+        )
         _register_single_lane("agent", opts)
         return
 
     if sub not in ("update", "done", "fail"):
         die(f"unknown agent subcommand {sub!r}; use start, update, done, or fail")
 
-    opts = {"allow_overlap": False}
-    i = 0
-    while i < len(rest):
-        if rest[i] == "--allow-overlap":
-            opts["allow_overlap"] = True
-            i += 1
-        elif rest[i].startswith("--") and i + 1 < len(rest):
-            opts[rest[i][2:]] = rest[i + 1]
-            i += 2
-        else:
-            die(f"bad agent {sub} argument {rest[i]!r}")
+    opts = _parse_flags(
+        rest, AGENT_UPDATE_FLAGS, f"agent {sub}", AGENT_UPDATE_USAGE,
+        boolean_flags=("allow_overlap",),
+        defaults={"allow_overlap": False},
+    )
 
     if opts.get("batch"):
         os.environ["BOARD_BATCH"] = opts["batch"]
@@ -842,14 +882,13 @@ def cmd_pulse(a):
             drop = set(pulse_indices[:-MAX_PULSE_HISTORY])
             lane["history"] = [ev for idx, ev in enumerate(hist) if idx not in drop]
 
-    usage_changed = False
     if tok:
-        usage_changed = _record_usage(
+        _record_usage(
             d, sid, lane["id"], now,
             tok.get("in", 0), tok.get("out", 0),
             tok.get("cache", 0), tok.get("reasoning", 0),
         )
-    save(p, d, update_index=usage_changed)
+    save(p, d)
     print(f"pulse {batch}/{lane['id']}: {text}")
 
 
@@ -928,7 +967,7 @@ def cmd_usage(a):
             tmp.replace(p)
             rebuild_index()
         else:
-            save(p, d, update_index=True)
+            save(p, d)
     print(f"usage {batch}/{resolved_lane} ({sid}): in={tok['in']} out={tok['out']}")
 
 

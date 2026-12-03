@@ -239,6 +239,8 @@ class AgentBoardTest(unittest.TestCase):
             "init", "--batch", "20261203-1200", "--repo", "app",
             "--lanes", "A=JIRA-1; B=JIRA-2", sid="ses_lead",
         )
+        indexed_ts = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+                      if r["batch"] == "20261203-1200"][0]["ts"]
         self.run_board("A=r", "--session", "A", "ses_child_a", sid="ses_lead")
         self.run_board("B=r", "--session", "B", "ses_child_b", sid="ses_lead")
 
@@ -272,6 +274,26 @@ class AgentBoardTest(unittest.TestCase):
         self.assertGreater(lane_a["heartbeat_at"], 0)
         pulses = [ev for ev in lane_a["history"] if ev.get("kind") == "pulse"]
         self.assertEqual([p["text"] for p in pulses], ["reading brief", "running pytest"])
+
+        # Regression (BUG-001): a token-less pulse must still refresh the cached index row
+        row = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+               if r["batch"] == "20261203-1200"][0]
+        self.assertEqual(row["ts"], doc["ts"])
+        self.assertGreater(row["ts"], indexed_ts)
+        self.assertTrue(row["live"])
+        self.assertFalse(row["done"])
+
+        # Positive control: a token-bearing pulse still records usage in the same row
+        self.run_board(
+            "pulse", "--tokens-in", "1000", "--tokens-out", "100", "token sync",
+            sid="ses_child_a",
+        )
+        doc = json.loads((self.state / "20261203-1200" / "status.json").read_text())
+        row = [r for r in json.loads((self.state / "batches.json").read_text())["batches"]
+               if r["batch"] == "20261203-1200"][0]
+        self.assertEqual(row["ts"], doc["ts"])
+        self.assertEqual(row["tokens"], {"in": 1000, "out": 100, "cache": 0, "reasoning": 0})
+        self.assertEqual(doc["usage"]["ses_child_a"]["in"], 1000)
 
         # Parent transitions A -> d: clears activity/heartbeat and blocks further pulses
         self.run_board("A=d:abc1234", sid="ses_lead")
@@ -324,6 +346,259 @@ class AgentBoardTest(unittest.TestCase):
         idx = json.loads((self.state / "batches.json").read_text())
         b = [x for x in idx["batches"] if x["batch"] == "20261203-1215"][0]
         self.assertEqual(b["tokens"], {"in": 42000, "out": 6300, "cache": 60000, "reasoning": 3000})
+    def test_unknown_flags_rejected_per_command(self):
+        # init: typo fails closed and creates nothing
+        r = self.run_board(
+            "init", "--batch", "badinit", "--repo", "app", "--lanes", "A=BUG-1",
+            "--brnach", "main", expect=2,
+        )
+        self.assertIn("unknown init flag", r.stderr)
+        self.assertIn("--brnach", r.stderr)
+        self.assertFalse((self.state / "badinit" / "status.json").exists())
+
+        # register: typo fails closed and creates nothing
+        r = self.run_board(
+            "register", "--id", "badreg", "--repo", "app", "--items", "BUG-1",
+            "--brnach", "main", expect=2,
+        )
+        self.assertIn("unknown register flag", r.stderr)
+        self.assertIn("--brnach", r.stderr)
+        self.assertFalse((self.state / "badreg" / "status.json").exists())
+
+        # agent start: typo fails closed and creates nothing
+        r = self.run_board(
+            "agent", "start", "--id", "badagent", "--repo", "app", "--task", "t",
+            "--worktre", str(self.wt), expect=2,
+        )
+        self.assertIn("unknown agent start flag", r.stderr)
+        self.assertIn("--worktre", r.stderr)
+        self.assertFalse((self.state / "badagent" / "status.json").exists())
+
+        # fixture for the mutating subcommands
+        self.run_board(
+            "agent", "start", "--id", "agent-typo", "--repo", "app",
+            "--task", "typo guard", "--items", "BUG-1", expect=0,
+        )
+        self.run_board("agent", "update", "--note", "keep-note", "--evidence", "keep-ev")
+        p = self.state / "agent-typo" / "status.json"
+
+        def snapshot():
+            doc = json.loads(p.read_text())
+            lane = doc["lanes"][0]
+            return (doc["done"], lane.get("note", ""), lane.get("evidence", ""), lane.get("state", ""))
+
+        before = snapshot()
+        for sub in ("update", "done", "fail"):
+            r = self.run_board("agent", sub, "--evidnce", "deadbeef", expect=2)
+            self.assertIn(f"unknown agent {sub} flag", r.stderr)
+            self.assertIn("--evidnce", r.stderr)
+            self.assertEqual(snapshot(), before)
+
+    def test_documented_flags_accepted_per_command(self):
+        self.run_board(
+            "init", "--batch", "20261203-1300", "--repo", "app", "--base", "main@aaa111",
+            "--lanes", "A=BUG-10; B=BUG-11", "--kind", "team", "--title", "Flag sweep",
+            "--allow-overlap", expect=0,
+        )
+        doc = json.loads((self.state / "20261203-1300" / "status.json").read_text())
+        self.assertEqual(doc["repo"], "app")
+        self.assertEqual(doc["base"], "main@aaa111")
+        self.assertEqual(doc["kind"], "team")
+        self.assertEqual(doc["title"], "Flag sweep")
+        self.assertEqual([l["items"] for l in doc["lanes"]], ["BUG-10", "BUG-11"])
+
+        self.run_board(
+            "init", "--batch", "20261203-1301", "--repos", "app=main@sha",
+            "--lanes", "A=BUG-12", expect=0,
+        )
+        doc = json.loads((self.state / "20261203-1301" / "status.json").read_text())
+        self.assertEqual(doc["repos"], {"app": "main@sha"})
+
+        self.run_board(
+            "register", "--kind", "ship", "--repo", "app", "--base", "main@bbb222",
+            "--items", "BUG-20", "--title", "Ship it", "--state", "b", "--id", "ship-flags",
+            "--note", "registered", "--brief", "prompts/BUG-101.md", "--branch", "team/x",
+            "--worktree", str(self.wt), "--session", "ses_lane", "--allow-overlap",
+            sid="ses_reg", expect=0,
+        )
+        doc = json.loads((self.state / "ship-flags" / "status.json").read_text())
+        lane = doc["lanes"][0]
+        self.assertEqual(doc["kind"], "ship")
+        self.assertEqual(doc["title"], "Ship it")
+        self.assertEqual(doc["base"], "main@bbb222")
+        self.assertEqual(lane["repo"], "app")
+        self.assertEqual(lane["items"], "BUG-20")
+        self.assertEqual(lane["state"], "b")
+        self.assertEqual(lane["note"], "registered")
+        self.assertEqual(lane["brief"], "prompts/BUG-101.md")
+        self.assertEqual(lane["branch"], "team/x")
+        self.assertEqual(lane["worktree"], str(self.wt))
+        self.assertEqual(lane["session"], "ses_lane")
+
+        self.run_board(
+            "agent", "start", "--id", "agent-flags", "--repo", "app", "--base", "main@ccc333",
+            "--task", "agent task", "--items", "BUG-21", "--worktree", str(self.wt),
+            "--state", "r", "--allow-overlap", sid="ses_agent", expect=0,
+        )
+        doc = json.loads((self.state / "agent-flags" / "status.json").read_text())
+        lane = doc["lanes"][0]
+        self.assertEqual(doc["kind"], "agent")
+        self.assertEqual(lane["state"], "r")
+        self.assertEqual(lane["items"], "BUG-21")
+        self.assertEqual(lane["note"], "agent task")
+        self.assertEqual(lane["worktree"], str(self.wt))
+
+        self.run_board(
+            "agent", "update", "--batch", "agent-flags", "--state", "v",
+            "--note", "updated note", "--evidence", "cafe123", "--items", "BUG-22",
+            "--repo", "app2", "--base", "dev@ddd444", "--branch", "team/y",
+            "--worktree", str(self.wt), "--title", "Agent title", "--allow-overlap",
+            sid="ses_agent", expect=0,
+        )
+        doc = json.loads((self.state / "agent-flags" / "status.json").read_text())
+        lane = doc["lanes"][0]
+        self.assertEqual(lane["state"], "v")
+        self.assertEqual(lane["note"], "updated note")
+        self.assertEqual(lane["evidence"], "cafe123")
+        self.assertEqual(lane["items"], "BUG-22")
+        self.assertEqual(lane["repo"], "app2")
+        self.assertEqual(lane["branch"], "team/y")
+        self.assertEqual(lane["worktree"], str(self.wt))
+        self.assertEqual(doc["title"], "Agent title")
+        self.assertEqual(doc["repos"]["app2"], "dev@ddd444")
+
+        self.run_board(
+            "agent", "start", "--id", "agent-done-flags", "--repo", "app",
+            "--task", "done flags", "--items", "BUG-23", sid="ses_agent", expect=0,
+        )
+        self.run_board(
+            "agent", "done", "--batch", "agent-done-flags", "--evidence", "deadbee",
+            "--note", "closed", sid="ses_agent", expect=0,
+        )
+        doc = json.loads((self.state / "agent-done-flags" / "status.json").read_text())
+        self.assertTrue(doc["done"])
+        self.assertEqual(doc["lanes"][0]["evidence"], "deadbee")
+        self.assertEqual(doc["lanes"][0]["note"], "closed")
+
+        self.run_board(
+            "agent", "start", "--id", "agent-fail-flags", "--repo", "app",
+            "--task", "fail flags", "--items", "BUG-24", sid="ses_agent", expect=0,
+        )
+        self.run_board(
+            "agent", "fail", "--batch", "agent-fail-flags", "--evidence", "deadbef",
+            "--note", "blocked", sid="ses_agent", expect=0,
+        )
+        doc = json.loads((self.state / "agent-fail-flags" / "status.json").read_text())
+        self.assertTrue(doc["done"])
+        self.assertEqual(doc["lanes"][0]["state"], "x")
+
+    def test_flag_missing_value_rejected_but_booleans_accepted(self):
+        r = self.run_board("init", "--batch", "X", "--repo", expect=2)
+        self.assertIn("--repo needs a value", r.stderr)
+        self.assertFalse((self.state / "X" / "status.json").exists())
+
+        r = self.run_board("register", "--items", expect=2)
+        self.assertIn("needs a value", r.stderr)
+
+        r = self.run_board("agent", "update", "--note", expect=2)
+        self.assertIn("needs a value", r.stderr)
+
+        self.run_board(
+            "init", "--batch", "bool-force", "--repo", "app",
+            "--lanes", "A=BUG-30", "--force", expect=0,
+        )
+        self.run_board(
+            "init", "--batch", "bool-overlap", "--repo", "app",
+            "--lanes", "A=BUG-31", "--allow-overlap", expect=0,
+        )
+
+    def _inactive_current_fixture(self):
+        self.run_board(
+            "init", "--batch", "20261203-1400", "--repo", "app",
+            "--lanes", "A=BUG-201", sid="ses_y", expect=0,
+        )
+        self.run_board(
+            "init", "--batch", "20261203-0900", "--repo", "app",
+            "--lanes", "A=BUG-200", sid="ses_x", expect=0,
+        )
+        self.run_board("--batch", "20261203-0900", "--done", sid="ses_x", expect=0)
+        (self.state / "current").write_text("20261203-0900\n")
+
+    def test_inactive_current_redirects_writes_to_unique_live_batch(self):
+        self._inactive_current_fixture()
+        # A fresh session binds to the live batch without rewriting `current`
+        self.run_board("use", "20261203-1400", sid="ses_fresh", expect=0)
+        self.assertEqual((self.state / "current").read_text().strip(), "20261203-0900")
+
+        r = self.run_board("A=r")
+        self.assertIn("inactive batch", r.stderr)
+        self.assertIn("20261203-1400", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(y["lanes"][0]["state"], "r")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+        # Read path still honours `current`
+        r = self.run_board("show")
+        self.assertIn("20261203-0900", r.stdout)
+
+        # Same current, but now the batch it names is merely stale (not done)
+        p = self.state / "20261203-0900" / "status.json"
+        doc = json.loads(p.read_text())
+        doc["done"] = False
+        doc["ts"] = int(time.time() * 1000) - 24 * 3600 * 1000
+        p.write_text(json.dumps(doc))
+        r = self.run_board("A=b")
+        self.assertIn("inactive batch", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads(p.read_text())
+        self.assertEqual(y["lanes"][0]["state"], "b")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+    def test_explicit_batch_overrides_inactive_current(self):
+        self._inactive_current_fixture()
+        r = self.run_board("--batch", "20261203-0900", "A=v")
+        self.assertNotIn("inactive batch", r.stderr)
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        self.assertEqual(x["lanes"][0]["state"], "v")
+        self.assertEqual(y["lanes"][0]["state"], "q")
+
+    def test_session_binding_overrides_inactive_current(self):
+        self._inactive_current_fixture()
+        r = self.run_board("A=r", sid="ses_y")
+        self.assertNotIn("inactive batch", r.stderr)
+        y = json.loads((self.state / "20261203-1400" / "status.json").read_text())
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(y["lanes"][0]["state"], "r")
+        self.assertEqual(x["lanes"][0]["state"], "q")
+
+        # A bound session may still update its own finished batch
+        self.run_board("A=v", sid="ses_x", expect=0)
+        x = json.loads((self.state / "20261203-0900" / "status.json").read_text())
+        self.assertEqual(x["lanes"][0]["state"], "v")
+
+    def test_inactive_current_with_no_live_batch_fails_closed(self):
+        self.run_board(
+            "init", "--batch", "20261203-0900", "--repo", "app",
+            "--lanes", "A=BUG-200", sid="ses_x", expect=0,
+        )
+        self.run_board("--batch", "20261203-0900", "--done", sid="ses_x", expect=0)
+        (self.state / "current").write_text("20261203-0900\n")
+        p = self.state / "20261203-0900" / "status.json"
+
+        r = self.run_board("A=r", expect=2)
+        self.assertIn("inactive batch", r.stderr)
+        self.assertIn("20261203-0900", r.stderr)
+        self.assertIn("--batch", r.stderr)
+        self.assertEqual(json.loads(p.read_text())["lanes"][0]["state"], "q")
+
+        self.run_board("--batch", "20261203-0900", "A=r", expect=0)
+        self.assertEqual(json.loads(p.read_text())["lanes"][0]["state"], "r")
+
+        (self.state / "current").write_text("ghost\n")
+        r = self.run_board("A=b", expect=2)
+        self.assertIn("unknown batch 'ghost'", r.stderr)
 
 
 if __name__ == "__main__":
