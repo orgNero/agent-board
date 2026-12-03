@@ -41,6 +41,7 @@ import pathlib
 import re
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import time
@@ -971,6 +972,14 @@ def _is_path_allowed(url_parts, fs_path):
 
 class _ReusableThreadingHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
+
+    def server_bind(self):
+        # Skip HTTPServer's socket.getfqdn("127.0.0.1"), which can block
+        # 5-15s on macOS reverse-DNS/mDNS before listen() is called.
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
 
 
 class SafeBoardHandler(http.server.SimpleHTTPRequestHandler):
