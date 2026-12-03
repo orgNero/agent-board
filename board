@@ -948,10 +948,23 @@ class SafeBoardHandler(http.server.SimpleHTTPRequestHandler):
 
 
 def _is_board_pid(pid):
-    try:
-        cmdline = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().decode("utf-8", "ignore")
-    except OSError:
-        return False
+    proc_cmd = pathlib.Path(f"/proc/{pid}/cmdline")
+    if proc_cmd.exists():
+        try:
+            cmdline = proc_cmd.read_bytes().decode("utf-8", "ignore")
+        except OSError:
+            return False
+    else:
+        try:
+            r = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "command="],
+                capture_output=True, text=True, timeout=2,
+            )
+            if r.returncode != 0:
+                return False
+            cmdline = r.stdout
+        except (OSError, subprocess.SubprocessError):
+            return False
     return ("_httpd" in cmdline and "board" in cmdline) or ("http.server" in cmdline and ".team-status" in cmdline)
 
 

@@ -2,6 +2,8 @@
 
 Lightweight, zero-dependency workspace monitor and status board for AI agent runs: multi-lane `/team` batches, single-item `/ship` runs, and loose/standalone agents — all tracked in one local browser dashboard with cross-agent isolation guardrails.
 
+**Requirements:** Python 3.9+ on Linux, WSL, or macOS (stdlib only; uses POSIX `fcntl.flock`).
+
 ## Features
 
 - **Workspace Monitor (`http://127.0.0.1:<port>/`):** live overview of all active, stale (`>12h`), and completed runs across `/team`, `/ship`, and loose `agent` sessions, with kind filter pills, per-stage KPIs, shared-repo warnings, and item-conflict alerts.

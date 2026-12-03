@@ -189,7 +189,10 @@ class AgentBoardTest(unittest.TestCase):
         for blocked in ("sessions.json", "board", ".lock", ".git/HEAD"):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(url + blocked)
-            self.assertEqual(ctx.exception.code, 403, f"{blocked} should return 403")
+            try:
+                self.assertEqual(ctx.exception.code, 403, f"{blocked} should return 403")
+            finally:
+                ctx.exception.close()
 
     def test_stale_open_batch_warns_instead_of_blocking(self):
         stale_p = self.state / "20261201-1210" / "status.json"
