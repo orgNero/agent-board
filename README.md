@@ -90,13 +90,14 @@ Works with any agent harness (OpenCode, Claude Code, Codex, Antigravity, or cust
   ```
   - Never pass `--restart` to `board serve` during normal runs (it bounces the shared server for other live runs).
   - If two leads start in the same minute, append a suffix (e.g. `-b`) instead of `--force`.
-- **Pipelined lane transitions:**
+- **Lane transitions (one lane at a time, lead-driven):**
   - Launch brief-writer: `.team-status/board A=b --brief A prompts/BUG-101.md --session A <sid>`
   - Brief ready, implementer slot free: transition directly `A=r --worktree A <abs-path> --session A <impl-sid>`
   - Brief ready, implementer cap full: `A=w` (`brief-ready`; never use `d` for a finished brief)
   - Committed: `A=d:<short-sha>` (or `A=x --note A "<blocker>"`)
   - Merged into review: `A=e`
   - Decisions & standing notes: `--decision "<text>" --lane A`, `--standing "<text>"`
+- **Lane sequencing is lead-managed:** `init --lanes` creates every lane at `q`, and every later transition (`A=b`, `A=w`, `A=r`) is an explicit CLI call by the orchestrator. The board never advances a lane because another lane reached `d`; a lane left at `q` stays at `q` until the lead promotes it. When lanes have a logical order, the lead starts the next one itself once the earlier lane is committed.
 - **Subagents (`register-sync`):** always pass `--batch <batch>` explicitly (`.team-status/board --batch <batch> show --md`, `.team-status/board --batch <batch> --brief A prompts/_archive/...`) — never call `board use` or rely on `.team-status/current`.
 - **Closing merge:** verify `git rev-parse --short HEAD` still equals `<pinned-sha>` before merging `team/<batch>/review` into `<base-branch>`, then run `.team-status/board --done`.
 
@@ -201,9 +202,13 @@ It polls only active, non-terminal lanes that have a `session` recorded, classif
 
 ## States Reference
 
+Each code describes one lane's own progress. The board stores no relation between
+lanes and has no dependency model: nothing auto-advances when another lane reaches
+`d`. Cross-lane sequencing is the orchestrator's job.
+
 | Code | Label | Meaning |
 |---|---|---|
-| `q` | `queued` | Not started yet (or chained lane waiting on predecessor `d`) |
+| `q` | `queued` | Not started yet — the lead decides when to start it |
 | `b` | `briefing` | Brief authoring in flight |
 | `w` | `brief-ready` | Brief `READY` (or `BRIEF: direct`), waiting for an implementer slot |
 | `r` | `implementing` | Implementation / active agent work in flight |
