@@ -492,6 +492,10 @@ class AgentBoardTest(unittest.TestCase):
         self.assertTrue(doc["done"])
         self.assertEqual(doc["lanes"][0]["state"], "x")
 
+        self._write_project_profile()
+        r = self.run_board("project", "--json", expect=0)
+        self.assertEqual(json.loads(r.stdout)["project"], "agent-board")
+
     def test_flag_missing_value_rejected_but_booleans_accepted(self):
         r = self.run_board("init", "--batch", "X", "--repo", expect=2)
         self.assertIn("--repo needs a value", r.stderr)
@@ -599,6 +603,100 @@ class AgentBoardTest(unittest.TestCase):
         (self.state / "current").write_text("ghost\n")
         r = self.run_board("A=b", expect=2)
         self.assertIn("unknown batch 'ghost'", r.stderr)
+
+    def _write_project_profile(self, **overrides):
+        profile = {
+            "schema_version": 1,
+            "project": "agent-board",
+            "issues": {
+                "adapter": "obsidian-frontmatter",
+                "root": str(self.ws / "vault"),
+                "layout": "flat",
+            },
+            "briefs": {"dir": str(self.briefs)},
+            "closeout": {"adapter": "register-sync"},
+            "repos": {"demo": "main@abc123"},
+        }
+        profile.update(overrides)
+        (self.state / "project.json").write_text(json.dumps(profile))
+        return profile
+
+    def test_project_profile_reader_and_defaults(self):
+        self._write_project_profile()
+        r = self.run_board("project", "--json", expect=0)
+        data = json.loads(r.stdout)
+        self.assertEqual(
+            list(data),
+            ["schema_version", "project", "profile", "issues", "briefs", "closeout", "repos"],
+        )
+        self.assertEqual(data["schema_version"], 1)
+        self.assertEqual(data["project"], "agent-board")
+        self.assertEqual(data["profile"], str(self.state / "project.json"))
+        self.assertEqual(data["issues"], {
+            "adapter": "obsidian-frontmatter",
+            "root": str(self.ws / "vault"),
+            "layout": "flat",
+        })
+        self.assertEqual(data["briefs"], {
+            "dir": str(self.briefs),
+            "archive_dir": str(self.briefs / "_archive"),
+        })
+        self.assertEqual(data["closeout"], {"adapter": "register-sync"})
+        self.assertEqual(data["repos"], {"demo": "main@abc123"})
+
+        r = self.run_board("project", expect=0)
+        self.assertIn("agent-board", r.stdout)
+        self.assertIn(str(self.briefs / "_archive"), r.stdout)
+        self.assertIn("register-sync", r.stdout)
+        self._write_project_profile(repos={})
+        self.assertIn("(none)", self.run_board("project", expect=0).stdout)
+
+    def test_project_requires_profile(self):
+        r = self.run_board("project", expect=2)
+        self.assertIn("no project profile", r.stderr)
+        self.assertIn("project.json", r.stderr)
+
+    def test_project_incomplete_profile_names_missing_keys(self):
+        (self.state / "project.json").write_text(
+            json.dumps({"schema_version": 1, "project": "agent-board"})
+        )
+        r = self.run_board("project", "--json", expect=2)
+        for key in ("issues.adapter", "issues.root", "issues.layout", "briefs.dir", "closeout.adapter"):
+            self.assertIn(key, r.stderr)
+
+        self._write_project_profile(issues={
+            "adapter": "obsidian-frontmatter",
+            "root": str(self.ws / "vault"),
+            "layout": "nested",
+        })
+        r = self.run_board("project", "--json", expect=2)
+        self.assertIn("issues.layout", r.stderr)
+
+    def test_ensure_links_profile_precedence(self):
+        second = self.ws / "profile-prompts"
+        second.mkdir()
+        self._write_project_profile(briefs={"dir": str(second)})
+        self.run_board(
+            "agent", "start", "--repo", "app", "--task", "link check",
+            "--id", "agent-links", expect=0,
+        )
+
+        # Empty env is falsy, so the profile's briefs.dir wins and seeds briefs-root.
+        self.run_board("serve", extra_env={"AGENT_BOARD_BRIEFS": ""}, expect=0)
+        link = self.state / "briefs"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), second.resolve())
+        self.assertEqual((self.state / "briefs-root").read_text().strip(), str(second))
+
+        # A real env value still wins and never overwrites the legacy pointer.
+        self.run_board("serve", expect=0)
+        self.assertEqual(link.resolve(), self.briefs.resolve())
+        self.assertEqual((self.state / "briefs-root").read_text().strip(), str(second))
+
+    def test_unknown_project_flag_rejected(self):
+        r = self.run_board("project", "--jsn", expect=2)
+        self.assertIn("unknown project flag", r.stderr)
+        self.assertIn("--jsn", r.stderr)
 
 
 if __name__ == "__main__":

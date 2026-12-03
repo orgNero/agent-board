@@ -9,6 +9,7 @@ agents in one workspace monitor (http://127.0.0.1:<port>/).
   board stop                                   # stop the board server
   board check [--items "..."] [--repo R]       # check active runs & overlaps
   board index                                  # rebuild batches.json index
+  board project [--json]                       # read & validate .team-status/project.json
   board init --batch B --repo R --base S --lanes "A=TH-022; B=..." [--kind team|ship|agent] [--title T] [--allow-overlap]
   board init --batch B --repos "r1=main@sha1; r2=dev@sha2" --lanes "A=...; B=..."
   board register --kind ship|agent --repo R [--base S] --items "BUG-1" [--title T] [--state b|r] [--id B] [--allow-overlap]
@@ -971,6 +972,109 @@ def cmd_usage(a):
     print(f"usage {batch}/{resolved_lane} ({sid}): in={tok['in']} out={tok['out']}")
 
 
+PROJECT_LAYOUTS = frozenset({"flat", "bugs-ideas"})
+PROJECT_REQUIRED_KEYS = (
+    "schema_version",
+    "project",
+    "issues.adapter",
+    "issues.root",
+    "issues.layout",
+    "briefs.dir",
+    "closeout.adapter",
+)
+PROJECT_USAGE = "[--json]"
+
+
+def _profile_get(raw, dotted):
+    node = raw
+    for key in dotted.split("."):
+        if not isinstance(node, dict) or key not in node:
+            return None
+        node = node[key]
+    return node
+
+
+def load_project_profile():
+    """Read and validate ROOT/project.json, the workspace machine contract."""
+    path = ROOT / "project.json"
+    if not path.exists():
+        die(f"no project profile at {path}")
+    try:
+        raw = json.loads(path.read_text())
+    except OSError as exc:
+        die(f"cannot read project profile at {path}: {exc}")
+    except ValueError as exc:
+        die(f"invalid project profile at {path}: {exc}")
+    if not isinstance(raw, dict):
+        die(f"invalid project profile at {path}: top level must be an object")
+
+    missing = [key for key in PROJECT_REQUIRED_KEYS if _profile_get(raw, key) is None]
+    if missing:
+        die(f"invalid project profile at {path}: missing required key(s): {', '.join(missing)}")
+
+    schema_version = _profile_get(raw, "schema_version")
+    if isinstance(schema_version, bool) or not isinstance(schema_version, int) or schema_version != 1:
+        die(f"invalid project profile at {path}: schema_version must be the integer 1")
+    project = _profile_get(raw, "project")
+    if not isinstance(project, str) or not project.strip():
+        die(f"invalid project profile at {path}: project must be a non-empty string")
+    for key in ("issues.adapter", "issues.root", "briefs.dir", "closeout.adapter"):
+        value = _profile_get(raw, key)
+        if not isinstance(value, str) or not value.strip():
+            die(f"invalid project profile at {path}: {key} must be a non-empty string")
+    layout = _profile_get(raw, "issues.layout")
+    if not isinstance(layout, str) or layout not in PROJECT_LAYOUTS:
+        die(f"invalid project profile at {path}: issues.layout must be one of "
+            f"{', '.join(sorted(PROJECT_LAYOUTS))}, got {layout!r}")
+
+    briefs_dir = pathlib.Path(_profile_get(raw, "briefs.dir")).expanduser()
+    archive = _profile_get(raw, "briefs.archive_dir")
+    if archive is None:
+        archive_dir = briefs_dir / "_archive"
+    elif not isinstance(archive, str) or not archive.strip():
+        die(f"invalid project profile at {path}: briefs.archive_dir must be a non-empty string")
+    else:
+        archive_dir = pathlib.Path(archive).expanduser()
+    repos = raw.get("repos", {})
+    if not isinstance(repos, dict):
+        die(f"invalid project profile at {path}: repos must be an object")
+
+    return {
+        "schema_version": 1,
+        "project": project,
+        "profile": str(path),
+        "issues": {
+            "adapter": _profile_get(raw, "issues.adapter"),
+            "root": str(pathlib.Path(_profile_get(raw, "issues.root")).expanduser()),
+            "layout": layout,
+        },
+        "briefs": {"dir": str(briefs_dir), "archive_dir": str(archive_dir)},
+        "closeout": {"adapter": _profile_get(raw, "closeout.adapter")},
+        "repos": dict(repos),
+    }
+
+
+def cmd_project(a):
+    opts = _parse_flags(a, frozenset(), "project", PROJECT_USAGE, boolean_flags=("json",))
+    profile = load_project_profile()
+    if opts.get("json"):
+        print(json.dumps(profile, indent=2))
+        return
+    repos = ", ".join(f"{name}={base}" if base else name for name, base in profile["repos"].items())
+    rows = [
+        ("project", profile["project"]),
+        ("profile", profile["profile"]),
+        ("issues", f"{profile['issues']['adapter']} ({profile['issues']['layout']}) {profile['issues']['root']}"),
+        ("briefs", profile["briefs"]["dir"]),
+        ("archive", profile["briefs"]["archive_dir"]),
+        ("closeout", profile["closeout"]["adapter"]),
+        ("repos", repos or "(none)"),
+    ]
+    width = max(len(key) for key, _ in rows)
+    for key, value in rows:
+        print(f"{key:<{width}}  {value}")
+
+
 def cmd_use(a):
     lock()
     if not a:
@@ -1093,12 +1197,32 @@ def ensure_links():
         except OSError:
             pass
 
+    def _profile_briefs_dir():
+        """Profile source for the briefs link; a malformed profile must never stop serve."""
+        try:
+            value = json.loads((ROOT / "project.json").read_text())["briefs"]["dir"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        if not isinstance(value, str) or not value.strip():
+            return None
+        return pathlib.Path(value).expanduser()
+
     src = None
+    profile_src = False
+    root_file = ROOT / "briefs-root"
     if os.environ.get("AGENT_BOARD_BRIEFS") or os.environ.get("BOARD_BRIEFS"):
         src = pathlib.Path(os.environ.get("AGENT_BOARD_BRIEFS") or os.environ["BOARD_BRIEFS"])
-    elif (ROOT / "briefs-root").exists():
-        src = pathlib.Path((ROOT / "briefs-root").read_text().strip())
+    else:
+        src = _profile_briefs_dir()
+        profile_src = src is not None
+        if src is None and root_file.exists():
+            src = pathlib.Path(root_file.read_text().strip())
     if src and src.is_dir():
+        if profile_src and not root_file.exists():
+            try:
+                root_file.write_text(f"{src}\n")
+            except OSError:
+                pass
         link("briefs", src)
 
     wt = pathlib.Path(
@@ -1470,6 +1594,8 @@ def main(argv):
         return cmd_check(argv[1:])
     if argv[0] == "index":
         return cmd_index(argv[1:])
+    if argv[0] == "project":
+        return cmd_project(argv[1:])
     if "--batch" in argv:
         i = argv.index("--batch")
         if i + 1 >= len(argv):

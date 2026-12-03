@@ -30,6 +30,7 @@ Keep the **code repo** (`agent-board/`) separate from your workspace's **runtime
 ├── board -> ~/repos/agent-board/board
 ├── index.html -> ~/repos/agent-board/index.html
 ├── brief.html -> ~/repos/agent-board/brief.html
+├── project.json                  # machine contract: issues/briefs/closeout roots
 ├── briefs -> <path/to/prompts>   # auto-created by `board serve`/`monitor`
 ├── worktrees -> <workspace>/.worktrees
 ├── batches.json                  # workspace-wide live index (atomic)
@@ -53,7 +54,7 @@ Static UI assets (`index.html`, `brief.html`) are served from the `agent-board` 
 | Variable | Purpose | Default |
 |---|---|---|
 | `AGENT_BOARD_DIR` / `BOARD_DIR` | Runtime state directory | Symlink parent / `<workspace>/.team-status` |
-| `AGENT_BOARD_BRIEFS` / `BOARD_BRIEFS` | Briefs directory linked as `briefs/` | `<ROOT>/briefs-root` file, if present |
+| `AGENT_BOARD_BRIEFS` / `BOARD_BRIEFS` | Briefs directory linked as `briefs/` | `project.json` `briefs.dir`, then `<ROOT>/briefs-root` file, if present |
 | `AGENT_BOARD_WORKTREES` / `BOARD_WORKTREES` | Worktrees root linked as `worktrees/` | `<ROOT>/../.worktrees` |
 | `AGENT_BOARD_SESSION_ID` | Harness-agnostic session ownership key (also auto-reads `OPENCODE_SESSION_ID`, `CLAUDE_SESSION_ID`, `CODEX_SESSION_ID`) | *(unbound shell)* |
 | `AGENT_BOARD_ITEM_REGEX` | Custom regex for extracting claimed item IDs | `\b([A-Z]{2,}(?:-[A-Z0-9]+)*)-(\d+)((?:\s*,\s*\d+)*)\b` |
@@ -77,6 +78,26 @@ echo "/path/to/prompts" > <workspace>/.team-status/briefs-root
 # Start (or reuse) the server and print the Workspace Monitor URL
 <workspace>/.team-status/board monitor
 ```
+
+### Project profile (`project.json`)
+
+`<workspace>/.team-status/project.json` is the machine contract for one workspace. When present, `board` validates it and resolves the briefs directory, issue roots, close-out adapter, and repo list from it instead of relying on per-project prompt paths:
+
+```json
+{
+  "schema_version": 1,
+  "project": "<name>",
+  "issues": {"adapter": "obsidian-frontmatter", "root": "<vault>/<project>", "layout": "flat"},
+  "briefs": {"dir": "<vault>/<project>/prompts", "archive_dir": "<vault>/<project>/prompts/_archive"},
+  "closeout": {"adapter": "register-sync"},
+  "repos": {"<repo>": "main@<sha>"}
+}
+```
+
+- `board project` prints the resolved profile as aligned human lines; `board project --json` prints it as JSON. A missing or invalid profile exits `2` and lists every missing required key. `archive_dir` defaults to `<briefs.dir>/_archive` and `repos` defaults to `{}`.
+- `issues.layout` is `flat` (one `<ID> — <topic>.md` per issue under `issues.root`) or `bugs-ideas` (`issues.root/{bugs,ideas}/`).
+- Briefs link precedence: `AGENT_BOARD_BRIEFS`/`BOARD_BRIEFS` > `project.json` `briefs.dir` > the legacy `<ROOT>/briefs-root` file. When the profile supplies the directory and no `briefs-root` exists, `serve`/`monitor` write it for compatibility; an existing `briefs-root` is never overwritten.
+- **SCOPE MISMATCH — stop and ask** if the target repo is neither the workspace root nor listed in `repos`, or if any write path falls outside the resolved profile's briefs/issues roots; never fall back to another project's vault. A named legacy fallback applies only when no profile exists and the working directory is inside that legacy workspace.
 
 ### 2. Wire multi-lane team orchestrators (e.g. `/team`)
 
