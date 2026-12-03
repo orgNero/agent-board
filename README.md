@@ -156,6 +156,21 @@ Canonical lane states (`q/b/w/r/v/d/x/e`) stay strictly parent-owned so subagent
 - **Session-locked:** only succeeds when the session ID matches `lane.session`; rejects mismatches, terminal lanes (`d`/`e`/`x`), and completed runs.
 - **Non-intrusive:** updates `activity` + `heartbeat_at` (displayed under the state badge with staleness warning at `≥5m`) and appends deduplicated, bounded `pulse` entries (last 25) to lane history; cleared automatically when the parent transitions state or reassigns the lane.
 
+#### OpenCode Zero-Token Adapter (`adapters/opencode_watcher.py`)
+
+For OpenCode users who want live mid-run subagent pulses with **zero prompt changes and zero agent tokens**, run the read-only SQLite watcher alongside the board server:
+
+```bash
+# Start background watcher (reads ~/.local/share/opencode/opencode.db read-only)
+/path/to/agent-board/adapters/opencode_watcher.py start --board <workspace>/.team-status/board
+
+# Check status or stop
+/path/to/agent-board/adapters/opencode_watcher.py status --board <workspace>/.team-status/board
+/path/to/agent-board/adapters/opencode_watcher.py stop   --board <workspace>/.team-status/board
+```
+
+It polls only active, non-terminal lanes that have a `session` recorded, classifies tool calls into short secret-free milestones (`reading <file>`, `editing <file>`, `running tests`, `running lint gate`, `thinking`, `session error`), and feeds them through `board pulse`.
+
 ---
 
 ## Cross-Agent Isolation Guardrails
